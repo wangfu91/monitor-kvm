@@ -13,8 +13,8 @@ switching can be added later. It does not expose arbitrary VCP writes.
 
 | Platform | Verified environment | Transport | Status |
 | --- | --- | --- | --- |
-| Linux | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Hardware verified |
-| macOS | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`) | LG HID control interface | Protocol and hardware verified |
+| Linux | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Production CLI hardware verified |
+| macOS | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`) | LG HID control interface | Production CLI hardware verified |
 
 The built-in profile matches the following identifiers exactly:
 
@@ -24,6 +24,9 @@ The built-in profile matches the following identifiers exactly:
 
 Other models, revisions, firmware versions, and operating systems are not yet
 claimed to work. Windows is outside the v0.1 scope.
+
+See [`docs/hardware-validation.md`](docs/hardware-validation.md) for the
+tested topology, command coverage, safety observations, and remaining limits.
 
 ## Safety model
 
@@ -61,6 +64,22 @@ cargo build --release
 ```
 
 The binary uses native Rust libraries. It does not invoke `ddcutil` at runtime.
+
+### Install from a clone
+
+After building and testing a trusted checkout, install the current binary into
+Cargo's user binary directory on either platform:
+
+```sh
+cargo test --all-features
+cargo install --path . --locked
+monitor-kvm --version
+```
+
+By default this places `monitor-kvm` in `$CARGO_HOME/bin` (normally
+`~/.cargo/bin`). Pull and run the same `cargo install` command again to update
+the installed binary. This project does not currently publish crates or
+prebuilt release artifacts.
 
 ## Usage
 

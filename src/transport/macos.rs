@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+use hidapi::{DeviceInfo, HidApi, HidDevice};
+
+use crate::{
+    config::DeviceSelector,
+    core::{KvmDevice, VcpReading, WriteReceipt},
+    error::{AppError, Result},
+    profile::MonitorProfile,
+};
+
+use super::{
+    DeviceDescriptor, DiagnosticNote, PlatformTransport,
+    lg_hid_protocol::{REPORT_LEN, get_vcp_frames, parse_get_vcp, set_vcp_frames},
+    select_one, selector_matches,
+};
+
+pub struct MacTransport;
+
+struct MacDevice {
+    device: HidDevice,
+}
+
+fn map_hid_error(context: &str, error: impl std::fmt::Display) -> AppError {
+    let message = format!("{context}: {error}");
+    let lowercase = message.to_ascii_lowercase();
+    if lowercase.contains("not permitted") || lowercase.contains("permission") {
+        AppError::PermissionDenied(format!(
+            "{message}; run the binary outside a restricted application sandbox"
+        ))
+    } else {
+        AppError::Transport(message)
+    }
+}
+
+fn descriptor(device: &DeviceInfo, profile: &MonitorProfile) -> DeviceDescriptor {
+    DeviceDescriptor {
+        backend: "macos-hid".into(),
+        backend_id: device.path().to_string_lossy().into_owned(),
+        manufacturer: device.manufacturer_string().map(str::to_owned),
+        model: device.product_string().map(str::to_owned),
+        serial: device.serial_number().map(str::to_owned),
+        profile_match: profile.matches_macos(
+            device.vendor_id(),
+            device.product_id(),
+            device.usage_page(),
+            device.usage(),
+            device.product_string(),
+        ),
+    }
+}
+
+fn send(device: &HidDevice, report: &[u8]) -> Result<()> {
+    let written = device
+        .write(report)
+        .map_err(|error| map_hid_error("write LG HID report", error))?;
+    if written != report.len() {
+        return Err(AppError::Transport(format!(
+            "short LG HID write: wrote {written} of {} bytes; outcome is indeterminate and will not be retried",
+            report.len()
+        )));
+    }
+    Ok(())
+}
+
+fn indeterminate_set_error(phase: &str, error: AppError) -> AppError {
+    let message = format!("{phase}: {error}; Set outcome is indeterminate and will not be retried");
+    match error {
+        AppError::PermissionDenied(_) => AppError::PermissionDenied(message),
+        _ => AppError::Transport(message),
+    }
+}
+
+impl KvmDevice for MacDevice {
+    fn read_vcp(&mut self, code: u8) -> Result<VcpReading> {
+        let frames = get_vcp_frames(code)?;
+        send(&self.device, &frames.submit)?;
+        send(&self.device, &frames.request_reply)?;
+        let mut report = [0; REPORT_LEN];
+        let count = self
+            .device
+            .read_timeout(&mut report, 1000)
+            .map_err(|error| map_hid_error("read LG HID response", error))?;
+        if count == 0 {
+            return Err(AppError::Transport(
+                "timed out waiting for the LG Get VCP response".into(),
+            ));
+        }
+        parse_get_vcp(&report[..count], code)
+    }
+
+    fn write_vcp_once(&mut self, code: u8, value: u16) -> Result<WriteReceipt> {
+        let frames = set_vcp_frames(code, value)?;
+        send(&self.device, &frames.submit)
+            .map_err(|error| indeterminate_set_error("send LG Set submit report", error))?;
+        send(&self.device, &frames.request_reply)
+            .map_err(|error| indeterminate_set_error("send LG Set reply request", error))?;
+        Ok(WriteReceipt {
+            disconnect_expected: true,
+        })
+    }
+}
+
+impl PlatformTransport for MacTransport {
+    fn name(&self) -> &'static str {
+        "macos-lg-hid"
+    }
+
+    fn list_devices(&self, profile: &MonitorProfile) -> Result<Vec<DeviceDescriptor>> {
+        let api = HidApi::new().map_err(|error| map_hid_error("initialize HIDAPI", error))?;
+        let matcher = &profile.matchers.macos;
+        Ok(api
+            .device_list()
+            .filter(|device| {
+                device.vendor_id() == matcher.vendor_id && device.product_id() == matcher.product_id
+            })
+            .map(|device| descriptor(device, profile))
+            .collect())
+    }
+
+    fn open(
+        &self,
+        profile: &MonitorProfile,
+        selector: &DeviceSelector,
+    ) -> Result<(DeviceDescriptor, Box<dyn KvmDevice>)> {
+        let api = HidApi::new().map_err(|error| map_hid_error("initialize HIDAPI", error))?;
+        let matches: Vec<_> = api
+            .device_list()
+            .filter_map(|device| {
+                let info = descriptor(device, profile);
+                (info.profile_match && selector_matches(&info, selector)).then_some((info, device))
+            })
+            .collect();
+        let (info, device_info) = select_one(matches, &format!("profile {}", profile.id))?;
+        let device = device_info
+            .open_device(&api)
+            .map_err(|error| map_hid_error("open LG monitor control interface", error))?;
+        Ok((info, Box::new(MacDevice { device })))
+    }
+
+    fn diagnostic_notes(&self, profile: &MonitorProfile) -> Vec<DiagnosticNote> {
+        match self.list_devices(profile) {
+            Ok(devices) => vec![DiagnosticNote {
+                check: "lg-hid-enumeration".into(),
+                ok: devices.iter().any(|device| device.profile_match),
+                message: format!(
+                    "found {} LG 043e:9a39 interface(s), {} matching the control usage",
+                    devices.len(),
+                    devices.iter().filter(|device| device.profile_match).count()
+                ),
+            }],
+            Err(error) => vec![DiagnosticNote {
+                check: "lg-hid-enumeration".into(),
+                ok: false,
+                message: error.to_string(),
+            }],
+        }
+    }
+}

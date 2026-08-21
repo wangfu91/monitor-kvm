@@ -1,0 +1,161 @@
+# monitor-kvm
+
+`monitor-kvm` is a small, safety-focused CLI for monitor-integrated KVM
+switches. Version 0.1 supports one deliberately narrow, hardware-verified use
+case: switching the independent USB upstream on an LG DualUp 28MQ780 while the
+monitor remains in Picture-by-Picture mode.
+
+The implementation is structured around built-in monitor profiles and
+platform transports so support for other monitors and combined video/USB
+switching can be added later. It does not expose arbitrary VCP writes.
+
+## Hardware and platform status
+
+| Platform | Verified environment | Transport | Status |
+| --- | --- | --- | --- |
+| Linux | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Hardware verified |
+| macOS | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`) | LG HID control interface | Protocol and hardware verified |
+
+The built-in profile matches the following identifiers exactly:
+
+- Linux EDID: manufacturer `GSM`, product `0x5bf5`, model `LG SDQHD`.
+- macOS HID: VID/PID `043e:9a39`, usage `ff00:0001`, product
+  `LG Monitor Controls`.
+
+Other models, revisions, firmware versions, and operating systems are not yet
+claimed to work. Windows is outside the v0.1 scope.
+
+## Safety model
+
+- Only VCP feature `0x55` and the audited values `0` (`usb-b`) and `1`
+  (`usb-c`) are available.
+- `switch` reads first and sends no write when the monitor is already at the
+  requested target. If the read fails, the command exits without writing.
+- `toggle` uses a fresh hardware read, never cached state.
+- Each changing command sends at most one Set request. It never retries and
+  never verifies after the write.
+- `doctor` is read-only and omits serial numbers and backend paths from its
+  shareable output.
+
+On macOS the HID device is expected to disconnect when USB moves away from the
+Mac. A successful complete write is reported as “request sent, disconnect
+expected”; a short write or mid-request error is indeterminate and is never
+retried automatically.
+
+## Build
+
+Rust 1.85 or newer is required because the crate uses Rust 2024 edition.
+
+Debian/Ubuntu build dependencies:
+
+```sh
+sudo apt install pkg-config libudev-dev
+cargo build --release
+```
+
+macOS requires the standard Xcode command-line tools:
+
+```sh
+cargo build --release
+```
+
+The binary uses native Rust libraries. It does not invoke `ddcutil` at runtime.
+
+## Usage
+
+```text
+monitor-kvm [--config PATH] [--profile ID] [--json] list
+monitor-kvm [--config PATH] [--profile ID] [--json] status
+monitor-kvm [--config PATH] [--profile ID] [--json] switch <TARGET>
+monitor-kvm [--config PATH] [--profile ID] [--json] toggle
+monitor-kvm [--config PATH] [--profile ID] [--json] doctor
+monitor-kvm [--json] profile list
+monitor-kvm [--json] profile show [ID]
+```
+
+With one matching DualUp attached, no configuration is required:
+
+```sh
+monitor-kvm list
+monitor-kvm status
+monitor-kvm switch usb-c
+monitor-kvm toggle
+monitor-kvm doctor
+```
+
+`list`, `status`, and `doctor` do not write to the monitor. `switch` and
+`toggle` can move the monitor-connected keyboard and mouse away from the
+computer running the command; keep the monitor joystick or a command on the
+other computer available as a recovery path.
+
+### Linux device permissions
+
+The current user needs read/write access to the relevant `/dev/i2c-*` node.
+Distributions commonly grant this through the `i2c` group or a udev ACL. The
+CLI diagnoses missing access but does not install packages, alter groups, or
+write udev rules.
+
+### macOS execution context
+
+The verified HID interface can be opened without Accessibility permission, a
+system extension, or SIP changes. Sandboxed applications may still be denied
+by IOKit; run the CLI from a normal terminal in that case.
+
+## Configuration
+
+The optional file is `monitor-kvm/config.toml` beneath the platform-standard
+configuration directory. Override it with `--config PATH`.
+
+```toml
+profile = "lg-dualup-28mq780"
+
+[device]
+serial = "optional-exact-serial"
+backend_id = "optional-backend-specific-id"
+
+[aliases]
+mac = "usb-c"
+linux = "usb-b"
+```
+
+Then `monitor-kvm switch mac` is equivalent to `monitor-kvm switch usb-c`.
+Aliases cannot replace the physical names `usb-b` and `usb-c`. If multiple
+monitors match, select one with an exact serial or backend ID instead of
+letting the CLI guess.
+
+## JSON contract
+
+`--json` writes exactly one JSON object to stdout. Success and runtime failure
+use schema version 1:
+
+```json
+{"schema_version":1,"ok":true,"command":"status","data":{}}
+{"schema_version":1,"ok":false,"error":{"code":"device_not_found","message":"..."}}
+```
+
+Exit code 0 means success, 1 means a runtime failure, and 2 is reserved for
+command-line usage errors. Stable runtime error codes are `config_invalid`,
+`profile_not_found`, `device_not_found`, `device_ambiguous`,
+`permission_denied`, `transport_error`, `protocol_error`, and `unknown_state`.
+
+## Scope and acknowledgements
+
+The Linux transport is built on
+[`ddc-hi`](https://github.com/arcnmx/ddc-hi). The hardware investigation and
+operational safety model were informed by
+[`ddcutil`](https://www.ddcutil.com/) and by a purpose-built macOS feasibility
+probe run against the author's DualUp. The production Rust implementation was
+written from protocol observations and test vectors; it does not copy source
+from unlicensed reverse-engineering snippets.
+
+Potential future work includes community-contributed profiles, combined video
+input and KVM actions, Windows support, a GUI, hotkeys, and pointer-edge
+switching. None of those are part of v0.1.
+
+## License
+
+Copyright (C) 2026 wangfu91
+
+This project is licensed under the GNU General Public License v3.0 only. See
+`LICENSE`. Contributions are accepted under the same license; the project does
+not use a contributor license agreement that permits proprietary relicensing.

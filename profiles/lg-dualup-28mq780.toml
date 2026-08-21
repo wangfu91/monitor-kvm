@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: GPL-3.0-only
+
+schema_version = 1
+id = "lg-dualup-28mq780"
+name = "LG DualUp 28MQ780"
+
+[match.linux]
+manufacturer_id = "GSM"
+product_code = 0x5bf5
+model_name = "LG SDQHD"
+
+[match.macos]
+vendor_id = 0x043e
+product_id = 0x9a39
+usage_page = 0xff00
+usage = 0x0001
+product = "LG Monitor Controls"
+
+[operations.usb-upstream]
+kind = "vcp"
+code = 0x55
+allowed_values = [0, 1]
+
+[[targets.usb-b.actions]]
+operation = "usb-upstream"
+value = 0
+
+[[targets.usb-c.actions]]
+operation = "usb-upstream"
+value = 1

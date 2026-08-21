@@ -1,0 +1,31 @@
+[package]
+name = "monitor-kvm"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform control for monitor-integrated KVM switches"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+default = ["linux-ddc", "macos-hid"]
+linux-ddc = ["dep:ddc-hi"]
+macos-hid = ["dep:hidapi"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-i2c"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { version = "2.6.6", default-features = false, features = ["macos-shared-device"], optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

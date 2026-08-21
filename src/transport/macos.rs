@@ -71,6 +71,18 @@ fn indeterminate_set_error(phase: &str, error: AppError) -> AppError {
     }
 }
 
+fn is_expected_set_disconnect(error: &AppError) -> bool {
+    let AppError::Transport(message) = error else {
+        return false;
+    };
+
+    // A Set can move the USB upstream (and this HID interface) away from the
+    // Mac before the following reply request completes. IOKit reports that
+    // expected race as kIOReturnNotResponding. Match the stable numeric code
+    // rather than accepting generic transport failures as successful writes.
+    message.to_ascii_lowercase().contains("(0xe00002ed)")
+}
+
 impl KvmDevice for MacDevice {
     fn read_vcp(&mut self, code: u8) -> Result<VcpReading> {
         let frames = get_vcp_frames(code)?;
@@ -93,8 +105,11 @@ impl KvmDevice for MacDevice {
         let frames = set_vcp_frames(code, value)?;
         send(&self.device, &frames.submit)
             .map_err(|error| indeterminate_set_error("send LG Set submit report", error))?;
-        send(&self.device, &frames.request_reply)
-            .map_err(|error| indeterminate_set_error("send LG Set reply request", error))?;
+        if let Err(error) = send(&self.device, &frames.request_reply)
+            && !is_expected_set_disconnect(&error)
+        {
+            return Err(indeterminate_set_error("send LG Set reply request", error));
+        }
         Ok(WriteReceipt {
             disconnect_expected: true,
         })
@@ -155,5 +170,31 @@ impl PlatformTransport for MacTransport {
                 message: error.to_string(),
             }],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_iokit_not_responding_as_expected_set_disconnect() {
+        let error = AppError::Transport(
+            "write LG HID report: hidapi error: IOHIDDeviceSetReport failed: \
+             (0xE00002ED) (iokit/common) device not responding"
+                .into(),
+        );
+
+        assert!(is_expected_set_disconnect(&error));
+    }
+
+    #[test]
+    fn does_not_accept_other_set_reply_failures_as_disconnects() {
+        assert!(!is_expected_set_disconnect(&AppError::Transport(
+            "write LG HID report: hidapi error: arbitrary failure".into(),
+        )));
+        assert!(!is_expected_set_disconnect(&AppError::PermissionDenied(
+            "write LG HID report: not permitted".into(),
+        )));
     }
 }

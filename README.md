@@ -38,9 +38,10 @@ claimed to work. Windows is outside the v0.1 scope.
   shareable output.
 
 On macOS the HID device is expected to disconnect when USB moves away from the
-Mac. A successful complete write is reported as “request sent, disconnect
-expected”; a short write or mid-request error is indeterminate and is never
-retried automatically.
+Mac. After the Set payload has been submitted, IOKit's `kIOReturnNotResponding`
+while requesting the reply is treated as that expected disconnect and reported
+as “request sent, disconnect expected.” A short write, submit error, or any
+other mid-request error is indeterminate and is never retried automatically.
 
 ## Build
 

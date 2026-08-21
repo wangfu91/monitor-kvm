@@ -103,6 +103,7 @@ impl MonitorProfile {
         }
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub fn matches_linux(
         &self,
         manufacturer_id: Option<&str>,

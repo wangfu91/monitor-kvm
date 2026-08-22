@@ -81,6 +81,16 @@ By default this places `monitor-kvm` in `$CARGO_HOME/bin` (normally
 the installed binary. This project does not currently publish crates or
 prebuilt release artifacts.
 
+Alternatively, after each release build, copy the finished executable to
+`~/.local/bin` without root privileges:
+
+```bash
+./scripts/install-release.sh
+```
+
+Set `MONITOR_KVM_INSTALL_DIR` to use a different user-writable directory. The
+script also respects `CARGO_TARGET_DIR` when locating the release executable.
+
 ## Usage
 
 ```text

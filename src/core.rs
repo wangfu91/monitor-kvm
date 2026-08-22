@@ -256,12 +256,17 @@ mod tests {
             aliases: BTreeMap::from([
                 ("mac".into(), "usb-c".into()),
                 ("linux".into(), "usb-b".into()),
+                ("windows".into(), "usb-b".into()),
             ]),
             ..Config::default()
         };
         let profile = profile();
         assert_eq!(resolve_target("USB-C", &config, &profile).unwrap(), "usb-c");
         assert_eq!(resolve_target("mac", &config, &profile).unwrap(), "usb-c");
+        assert_eq!(
+            resolve_target("windows", &config, &profile).unwrap(),
+            "usb-b"
+        );
     }
 
     #[test]

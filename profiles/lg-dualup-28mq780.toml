@@ -16,6 +16,9 @@ usage_page = 0xff00
 usage = 0x0001
 product = "LG Monitor Controls"
 
+[match.windows]
+hardware_id = "GSM5BF5"
+
 [operations.usb-upstream]
 kind = "vcp"
 code = 0x55

@@ -9,3 +9,4 @@ profile = "lg-dualup-28mq780"
 [aliases]
 mac = "usb-c"
 linux = "usb-b"
+windows = "usb-b"

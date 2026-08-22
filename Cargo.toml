@@ -7,9 +7,10 @@ license = "GPL-3.0-only"
 publish = false
 
 [features]
-default = ["linux-ddc", "macos-hid"]
+default = ["linux-ddc", "macos-hid", "windows-ddc"]
 linux-ddc = ["dep:ddc-hi"]
 macos-hid = ["dep:hidapi"]
+windows-ddc = ["dep:windows-sys"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -24,6 +25,9 @@ ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-i2c"], 
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { version = "2.6.6", default-features = false, features = ["macos-shared-device"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi"], optional = true }
 
 [profile.release]
 lto = true

@@ -67,12 +67,14 @@ mod tests {
                 [aliases]
                 mac = "usb-c"
                 linux = "usb-b"
+                windows = "usb-b"
                "#,
         )
         .unwrap();
         assert_eq!(parsed.profile.as_deref(), Some("lg-dualup-28mq780"));
         assert_eq!(parsed.device.serial.as_deref(), Some("abc"));
         assert_eq!(parsed.aliases["mac"], "usb-c");
+        assert_eq!(parsed.aliases["windows"], "usb-b");
     }
 
     #[test]

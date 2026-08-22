@@ -11,19 +11,22 @@ switching can be added later. It does not expose arbitrary VCP writes.
 
 ## Hardware and platform status
 
-| Platform | Verified environment                                           | Transport                | Status                           |
-| -------- | -------------------------------------------------------------- | ------------------------ | -------------------------------- |
-| Linux    | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Production CLI hardware verified |
-| macOS    | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`)          | LG HID control interface | Production CLI hardware verified |
+| Platform | Verified environment                                           | Transport                         | Status                           |
+| -------- | -------------------------------------------------------------- | --------------------------------- | -------------------------------- |
+| Linux    | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev`          | Production CLI hardware verified |
+| macOS    | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`)          | LG HID control interface          | Production CLI hardware verified |
+| Windows  | Windows 11 Pro 26H1 (`28020.2731`), x86_64                     | Native Monitor Configuration API  | Production CLI hardware verified |
 
 The built-in profile matches the following identifiers exactly:
 
 - Linux EDID: manufacturer `GSM`, product `0x5bf5`, model `LG SDQHD`.
 - macOS HID: VID/PID `043e:9a39`, usage `ff00:0001`, product
   `LG Monitor Controls`.
+- Windows EDID hardware ID: `GSM5BF5` (enumerated as
+  `LG SDQHD(DisplayPort)` on the verified system).
 
 Other models, revisions, firmware versions, and operating systems are not yet
-claimed to work. Windows is outside the v0.1 scope.
+claimed to work.
 
 See [`docs/hardware-validation.md`](docs/hardware-validation.md) for the
 tested topology, command coverage, safety observations, and remaining limits.
@@ -63,12 +66,19 @@ macOS requires the standard Xcode command-line tools:
 cargo build --release
 ```
 
+Windows requires the standard Rust MSVC toolchain. No third-party monitor
+utility or additional monitor driver is required:
+
+```powershell
+cargo build --release
+```
+
 The binary uses native Rust libraries. It does not invoke `ddcutil` at runtime.
 
 ### Install from a clone
 
 After building and testing a trusted checkout, install the current binary into
-Cargo's user binary directory on either platform:
+Cargo's user binary directory on any supported platform:
 
 ```sh
 cargo test --all-features
@@ -131,6 +141,16 @@ The verified HID interface can be opened without Accessibility permission, a
 system extension, or SIP changes. Sandboxed applications may still be denied
 by IOKit; run the CLI from a normal terminal in that case.
 
+### Windows DDC/CI
+
+Windows uses the low-level Monitor Configuration API over the active video
+connection. The built-in profile requires the exact `GSM5BF5` EDID hardware ID
+before a DDC/CI handle can be selected. DDC/CI must be enabled in the monitor's
+on-screen settings and supported by the display adapter and driver. The
+verified topology is DisplayPort plus USB-B for Windows and USB-C for macOS;
+switching USB upstreams does not disconnect the Windows DisplayPort control
+channel.
+
 ## Configuration
 
 The optional file is `monitor-kvm/config.toml` beneath the platform-standard
@@ -146,6 +166,7 @@ backend_id = "optional-backend-specific-id"
 [aliases]
 mac = "usb-c"
 linux = "usb-b"
+windows = "usb-b"
 ```
 
 Then `monitor-kvm switch mac` is equivalent to `monitor-kvm switch usb-c`.
@@ -176,11 +197,12 @@ operational safety model were informed by
 [`ddcutil`](https://www.ddcutil.com/) and by a purpose-built macOS feasibility
 probe run against the author's DualUp. The production Rust implementation was
 written from protocol observations and test vectors; it does not copy source
-from unlicensed reverse-engineering snippets.
+from unlicensed reverse-engineering snippets. The Windows transport calls the
+native Windows Monitor Configuration API through `windows-sys`.
 
 Potential future work includes community-contributed profiles, combined video
-input and KVM actions, Windows support, a GUI, hotkeys, and pointer-edge
-switching. None of those are part of v0.1.
+input and KVM actions, a GUI, hotkeys, and pointer-edge switching. None of
+those are part of v0.1.
 
 ## License
 

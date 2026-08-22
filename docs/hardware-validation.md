@@ -7,21 +7,23 @@ personal identifiers.
 ## Result
 
 The production `monitor-kvm` CLI successfully enumerated, read, and switched
-the independent USB upstream from both Linux and macOS. Switching the USB KVM
-did not change Picture-by-Picture mode or either video input.
+the independent USB upstream from Linux, macOS, and Windows. Switching the USB
+KVM did not change Picture-by-Picture mode or either video input.
 
-Validation completed on 2026-08-22 against code through merge commit
-`3cad6f3`.
+Linux and macOS validation completed on 2026-08-22 against code through merge
+commit `3cad6f3`. Windows validation completed the same day against the
+Windows-support worktree.
 
 ## Physical topology
 
 - Monitor: LG DualUp 28MQ780, manufactured in 2022.
 - Display mode: Picture-by-Picture with the two sources arranged vertically.
 - Upper source: Mac mini over USB-C.
-- Lower source: Linux PC over DisplayPort plus USB-B upstream.
+- Lower source: PC over DisplayPort plus USB-B upstream, booted into Linux or
+  Windows for the respective acceptance run.
 - Keyboard and mouse: ordinary USB 2.4 GHz receivers connected to the
   monitor's USB-A ports.
-- KVM mapping: VCP `0x55=0` selects USB-B/Linux; `0x55=1` selects USB-C/macOS.
+- KVM mapping: VCP `0x55=0` selects USB-B/PC; `0x55=1` selects USB-C/macOS.
 
 ## Linux acceptance
 
@@ -64,20 +66,43 @@ The following behavior was verified outside the restricted Codex sandbox:
 - No Accessibility permission, SIP change, system extension, or exclusive HID
   access was required.
 
+## Windows acceptance
+
+- OS: Windows 11 Pro 26H1, build `28020.2731`, x86_64.
+- Toolchain: Rust 1.97.1 MSVC.
+- Native transport: Windows Monitor Configuration API through
+  `windows-sys 0.61.2` over DisplayPort DDC/CI.
+- Exact active-monitor match: EDID hardware ID `GSM5BF5`; physical monitor
+  description `LG SDQHD(DisplayPort)`.
+
+The following behavior was verified on the Windows PC:
+
+- Zero-configuration `list` found exactly one matching DualUp without issuing
+  a DDC/CI request.
+- `status` and `doctor` read the recognized `usb-b` state (`0x55=0`).
+- A guarded `switch usb-b` detected the no-op and sent no Set request.
+- `switch usb-c` moved the USB upstream to the Mac, and a following
+  `switch usb-b` moved it back to Windows while the DisplayPort DDC/CI control
+  channel remained available.
+- A final `status` confirmed the restored `usb-b` state.
+- Each changing command sent one Set request with no retry or verification
+  write.
+
 ## Automated coverage
 
-GitHub Actions passes on both Ubuntu and macOS for formatting, strict Clippy,
-unit tests, and release builds. Tests cover profile matching, state mapping,
-aliases, no-op switching, failed-read safety, single write attempts, LG HID
-packet fixtures, malformed responses, known checksums, and stable JSON errors.
+GitHub Actions covers Ubuntu, macOS, and Windows for formatting, strict Clippy,
+unit tests, and release builds. Tests cover profile matching, Windows monitor
+interface-path parsing, state mapping, aliases, no-op switching, failed-read
+safety, single write attempts, LG HID packet fixtures, malformed responses,
+known checksums, and stable JSON errors.
 
 Hardware writes are intentionally excluded from automated CI.
 
 ## Remaining limits
 
 - Only this LG DualUp model and identifier set has been tested.
-- Windows, non-PBP video-input switching, GUI automation, hotkeys, and pointer
-  edge switching are not implemented.
+- Non-PBP video-input switching, GUI automation, hotkeys, and pointer-edge
+  switching are not implemented.
 - Sleep/wake cycles, hot-plug churn, multiple matching monitors, and long-term
   daily reliability need further observation.
 - The Linux dependency chain currently includes legacy `serde_yaml 0.7.5`

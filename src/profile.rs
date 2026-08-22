@@ -27,6 +27,7 @@ pub struct MonitorProfile {
 pub struct Matchers {
     pub linux: LinuxMatcher,
     pub macos: MacMatcher,
+    pub windows: WindowsMatcher,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -45,6 +46,12 @@ pub struct MacMatcher {
     pub usage_page: u16,
     pub usage: u16,
     pub product: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowsMatcher {
+    pub hardware_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -131,6 +138,13 @@ impl MonitorProfile {
             && usage == matcher.usage
             && product == Some(matcher.product.as_str())
     }
+
+    #[cfg(any(test, target_os = "windows"))]
+    pub fn matches_windows(&self, hardware_id: Option<&str>) -> bool {
+        hardware_id.is_some_and(|hardware_id| {
+            hardware_id.eq_ignore_ascii_case(&self.matchers.windows.hardware_id)
+        })
+    }
 }
 
 pub fn built_in_profiles() -> Result<Vec<MonitorProfile>> {
@@ -215,6 +229,7 @@ mod tests {
         let profile = built_in_profiles().unwrap().remove(0);
         assert!(profile.matches_linux(Some("GSM"), Some(0x5bf5), Some("LG SDQHD")));
         assert!(profile.matches_macos(0x043e, 0x9a39, 0xff00, 0x0001, Some("LG Monitor Controls")));
+        assert!(profile.matches_windows(Some("GSM5BF5")));
     }
 
     #[test]

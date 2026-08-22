@@ -11,13 +11,15 @@ and the project intends to use semantic versioning after its first tag.
 - Initial safety-focused CLI for the LG DualUp 28MQ780 independent USB KVM.
 - Linux DDC/CI transport using the native `ddc-hi` `i2c-dev` backend.
 - macOS LG HID transport using shared-device mode and exact interface matching.
+- Windows DDC/CI transport using the native Monitor Configuration API and
+  exact EDID hardware-ID matching.
 - `list`, `status`, `switch`, `toggle`, `doctor`, and profile inspection
   commands.
 - Stable JSON schema version 1 and stable runtime error codes.
 - Optional exact device selectors and user-defined target aliases.
 - Embedded, audited profile schema with room for ordered future actions.
-- Ubuntu and macOS CI for formatting, linting, tests, release builds, and
-  dependency license checks.
+- Ubuntu, macOS, and Windows CI for formatting, linting, tests, release builds,
+  and dependency license checks.
 
 ### Safety
 
@@ -29,5 +31,6 @@ and the project intends to use semantic versioning after its first tag.
 
 ### Validated
 
-- Production CLI hardware switching on Pop!_OS 24.04 and Apple Silicon macOS
-  27 developer beta 6 with an LG DualUp 28MQ780 in PBP mode.
+- Production CLI hardware switching on Pop!_OS 24.04, Apple Silicon macOS 27
+  developer beta 6, and Windows 11 Pro 26H1 with an LG DualUp 28MQ780 in PBP
+  mode.

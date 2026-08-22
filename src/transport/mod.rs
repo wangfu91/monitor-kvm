@@ -16,6 +16,8 @@ pub mod lg_hid_protocol;
 mod linux;
 #[cfg(all(target_os = "macos", feature = "macos-hid"))]
 mod macos;
+#[cfg(all(target_os = "windows", feature = "windows-ddc"))]
+mod windows;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceDescriptor {
@@ -53,6 +55,10 @@ pub fn platform_transport() -> Result<Box<dyn PlatformTransport>> {
     #[cfg(all(target_os = "macos", feature = "macos-hid"))]
     {
         return Ok(Box::new(macos::MacTransport));
+    }
+    #[cfg(all(target_os = "windows", feature = "windows-ddc"))]
+    {
+        return Ok(Box::new(windows::WindowsTransport));
     }
     #[allow(unreachable_code)]
     Err(AppError::Transport(

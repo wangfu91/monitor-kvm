@@ -11,10 +11,10 @@ switching can be added later. It does not expose arbitrary VCP writes.
 
 ## Hardware and platform status
 
-| Platform | Verified environment | Transport | Status |
-| --- | --- | --- | --- |
-| Linux | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Production CLI hardware verified |
-| macOS | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`) | LG HID control interface | Production CLI hardware verified |
+| Platform | Verified environment                                           | Transport                | Status                           |
+| -------- | -------------------------------------------------------------- | ------------------------ | -------------------------------- |
+| Linux    | Pop!_OS 24.04, Wayland, LG DualUp 28MQ780 manufactured in 2022 | DDC/CI through `i2c-dev` | Production CLI hardware verified |
+| macOS    | Apple Silicon, macOS 27 developer beta 6 (`26A5416b`)          | LG HID control interface | Production CLI hardware verified |
 
 The built-in profile matches the following identifiers exactly:
 
@@ -161,7 +161,7 @@ command-line usage errors. Stable runtime error codes are `config_invalid`,
 ## Scope and acknowledgements
 
 The Linux transport is built on
-[`ddc-hi`](https://github.com/arcnmx/ddc-hi). The hardware investigation and
+[`ddc-hi`](https://github.com/arcnmx/ddc-hi-rs). The hardware investigation and
 operational safety model were informed by
 [`ddcutil`](https://www.ddcutil.com/) and by a purpose-built macOS feasibility
 probe run against the author's DualUp. The production Rust implementation was

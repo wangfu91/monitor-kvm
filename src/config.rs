@@ -61,13 +61,13 @@ mod tests {
     fn parses_supported_configuration() {
         let parsed: Config = toml::from_str(
             r#"
-profile = "lg-dualup-28mq780"
-[device]
-serial = "abc"
-[aliases]
-mac = "usb-c"
-linux = "usb-b"
-"#,
+                profile = "lg-dualup-28mq780"
+                [device]
+                serial = "abc"
+                [aliases]
+                mac = "usb-c"
+                linux = "usb-b"
+               "#,
         )
         .unwrap();
         assert_eq!(parsed.profile.as_deref(), Some("lg-dualup-28mq780"));

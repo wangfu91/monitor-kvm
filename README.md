@@ -1,7 +1,7 @@
 # monitor-kvm
 
-`monitor-kvm` is a small, safety-focused CLI for monitor-integrated KVM
-switches. Version 0.1 supports one deliberately narrow, hardware-verified use
+`monitor-kvm` is a safety-focused controller for monitor-integrated KVM
+switches. Version 0.1 of the CLI supports one deliberately narrow, hardware-verified use
 case: switching the independent USB upstream on an LG DualUp 28MQ780 while the
 monitor remains in Picture-by-Picture mode.
 
@@ -74,6 +74,18 @@ cargo build --release
 ```
 
 The binary uses native Rust libraries. It does not invoke `ddcutil` at runtime.
+
+### GUI development preview
+
+The approved macOS–Windows GUI v1 is under active development. Its first vertical slice includes the GPUI window, persistent tray/menu agent, automatic same-monitor LAN discovery, authenticated peer sessions, top/bottom arrangement, global shortcut, modifier-plus-edge handoff, destination cursor placement, guarded KVM switching, and launch at login.
+
+Run the development build with:
+
+```powershell
+cargo run --all-features --bin monitor-kvm-gui
+```
+
+This preview is not ready for end-user distribution or unattended hardware use. See the [approved product specification](docs/gui-v1-product-specification.md) and [implementation status](docs/gui-v1-implementation-status.md) for the remaining Mac–Windows hardware and release validation.
 
 ### Install from a clone
 
@@ -200,9 +212,9 @@ written from protocol observations and test vectors; it does not copy source
 from unlicensed reverse-engineering snippets. The Windows transport calls the
 native Windows Monitor Configuration API through `windows-sys`.
 
-Potential future work includes community-contributed profiles, combined video
-input and KVM actions, a GUI, hotkeys, and pointer-edge switching. None of
-those are part of v0.1.
+Potential future work includes community-contributed profiles and combined
+video input and KVM actions. The GUI, hotkey, and pointer-edge work described
+above targets the next release and is not part of the stable CLI v0.1 contract.
 
 ## License
 

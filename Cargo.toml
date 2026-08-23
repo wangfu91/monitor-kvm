@@ -11,6 +11,24 @@ default = ["linux-ddc", "macos-hid", "windows-ddc"]
 linux-ddc = ["dep:ddc-hi"]
 macos-hid = ["dep:hidapi"]
 windows-ddc = ["dep:windows-sys"]
+gui = [
+    "dep:base64",
+    "dep:gpui",
+    "dep:hex",
+    "dep:mdns-sd",
+    "dep:sha2",
+    "dep:snow",
+    "dep:uuid",
+    "dep:tray-icon",
+    "dep:raw-window-handle",
+    "dep:security-framework",
+    "dep:core-graphics",
+    "dep:core-foundation",
+    "dep:plist",
+    "dep:objc",
+    "macos-hid",
+    "windows-ddc",
+]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -19,15 +37,35 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 toml = "0.9"
+base64 = { version = "0.23.1", optional = true }
+hex = { version = "0.4.3", optional = true }
+mdns-sd = { version = "0.21.0", default-features = false, optional = true }
+sha2 = { version = "0.11.0", optional = true }
+snow = { version = "0.10.0", optional = true }
+uuid = { version = "1.25.0", features = ["serde", "v4"], optional = true }
+tray-icon = { version = "0.24.2", default-features = false, optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-i2c"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { version = "2.6.6", default-features = false, features = ["macos-shared-device"], optional = true }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"], optional = true }
+security-framework = { version = "3.7.0", default-features = false, features = ["OSX_10_14"], optional = true }
+core-graphics = { version = "0.25.0", optional = true }
+core-foundation = { version = "0.10.0", optional = true }
+plist = { version = "1.10.0", default-features = false, optional = true }
+objc = { version = "0.2.7", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi"], optional = true }
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
+windows-sys = { version = "0.61.2", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+[[bin]]
+name = "monitor-kvm-gui"
+path = "src/bin/monitor-kvm-gui.rs"
+required-features = ["gui"]
 
 [profile.release]
 lto = true

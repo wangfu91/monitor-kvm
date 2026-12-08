@@ -122,8 +122,12 @@ impl MonitorProfile {
             && model_name == Some(self.matchers.linux.model_name.as_str())
     }
 
-    #[cfg(any(test, target_os = "macos"))]
-    pub fn matches_macos(
+    #[cfg(any(
+        test,
+        target_os = "macos",
+        all(target_os = "windows", feature = "edge")
+    ))]
+    pub fn matches_lg_hid(
         &self,
         vendor_id: u16,
         product_id: u16,
@@ -228,7 +232,13 @@ mod tests {
     fn matches_known_dualup_identifiers() {
         let profile = built_in_profiles().unwrap().remove(0);
         assert!(profile.matches_linux(Some("GSM"), Some(0x5bf5), Some("LG SDQHD")));
-        assert!(profile.matches_macos(0x043e, 0x9a39, 0xff00, 0x0001, Some("LG Monitor Controls")));
+        assert!(profile.matches_lg_hid(
+            0x043e,
+            0x9a39,
+            0xff00,
+            0x0001,
+            Some("LG Monitor Controls")
+        ));
         assert!(profile.matches_windows(Some("GSM5BF5")));
     }
 

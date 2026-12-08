@@ -118,6 +118,15 @@ pub fn switch(
     target: &str,
 ) -> Result<SwitchOutcome> {
     let current = read_state(device, profile)?;
+    switch_from_state(device, profile, current, target)
+}
+
+pub(crate) fn switch_from_state(
+    device: &mut dyn KvmDevice,
+    profile: &MonitorProfile,
+    current: KvmState,
+    target: &str,
+) -> Result<SwitchOutcome> {
     if current.target == target {
         return Ok(SwitchOutcome {
             previous: current.target.clone(),

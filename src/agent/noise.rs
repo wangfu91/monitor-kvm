@@ -5,10 +5,13 @@ use std::io::{Read, Write};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use snow::{Builder, HandshakeState, TransportState, params::NoiseParams};
+use snow::{Builder, HandshakeState, params::NoiseParams};
 use uuid::Uuid;
 
-use crate::error::{AppError, Result};
+use crate::{
+    error::{AppError, Result},
+    secure_channel::{Channel, read_u16_frame, write_u16_frame},
+};
 
 use super::{
     PlatformKind,
@@ -19,8 +22,6 @@ use super::{
 };
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
-const MAX_HANDSHAKE_FRAME: usize = u16::MAX as usize;
-const MAX_PLAINTEXT: usize = 60 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaticKeypair {
@@ -206,8 +207,7 @@ pub fn verify_peer_trust(
 }
 
 pub struct SecureTransport<S> {
-    stream: S,
-    noise: TransportState,
+    channel: Channel<S>,
     remote_hello: PeerHello,
     remote_public_key: [u8; 32],
 }
@@ -224,30 +224,11 @@ impl<S> SecureTransport<S> {
 
 impl<S: Read + Write> SecureTransport<S> {
     pub fn send(&mut self, message: &AgentMessage) -> Result<()> {
-        let plaintext = serde_json::to_vec(message)
-            .map_err(|error| AppError::Protocol(format!("serialize peer message: {error}")))?;
-        if plaintext.len() > MAX_PLAINTEXT {
-            return Err(AppError::Protocol("peer message is too large".into()));
-        }
-        let mut ciphertext = vec![0u8; plaintext.len() + 16];
-        let written = self
-            .noise
-            .write_message(&plaintext, &mut ciphertext)
-            .map_err(|error| AppError::Protocol(format!("encrypt peer message: {error}")))?;
-        ciphertext.truncate(written);
-        write_u32_frame(&mut self.stream, &ciphertext)
+        self.channel.send(message)
     }
 
     pub fn receive(&mut self) -> Result<AgentMessage> {
-        let ciphertext = read_u32_frame(&mut self.stream, MAX_PLAINTEXT + 16)?;
-        let mut plaintext = vec![0u8; ciphertext.len()];
-        let read = self
-            .noise
-            .read_message(&ciphertext, &mut plaintext)
-            .map_err(|error| AppError::Protocol(format!("decrypt peer message: {error}")))?;
-        plaintext.truncate(read);
-        serde_json::from_slice(&plaintext)
-            .map_err(|error| AppError::Protocol(format!("parse peer message: {error}")))
+        self.channel.receive()
     }
 }
 
@@ -333,62 +314,10 @@ fn finish_handshake<S>(
         .into_transport_mode()
         .map_err(|error| AppError::Protocol(format!("finish Noise handshake: {error}")))?;
     Ok(SecureTransport {
-        stream,
-        noise,
+        channel: Channel::new(stream, noise),
         remote_hello,
         remote_public_key,
     })
-}
-
-fn write_u16_frame(stream: &mut impl Write, payload: &[u8]) -> Result<()> {
-    if payload.len() > MAX_HANDSHAKE_FRAME {
-        return Err(AppError::Protocol(
-            "Noise handshake frame is too large".into(),
-        ));
-    }
-    stream
-        .write_all(&(payload.len() as u16).to_be_bytes())
-        .and_then(|_| stream.write_all(payload))
-        .and_then(|_| stream.flush())
-        .map_err(|error| AppError::Transport(format!("write peer handshake frame: {error}")))
-}
-
-fn read_u16_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
-    let mut length = [0u8; 2];
-    stream
-        .read_exact(&mut length)
-        .map_err(|error| AppError::Transport(format!("read peer handshake length: {error}")))?;
-    let mut payload = vec![0u8; u16::from_be_bytes(length) as usize];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|error| AppError::Transport(format!("read peer handshake frame: {error}")))?;
-    Ok(payload)
-}
-
-fn write_u32_frame(stream: &mut impl Write, payload: &[u8]) -> Result<()> {
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .and_then(|_| stream.write_all(payload))
-        .and_then(|_| stream.flush())
-        .map_err(|error| AppError::Transport(format!("write encrypted peer frame: {error}")))
-}
-
-fn read_u32_frame(stream: &mut impl Read, maximum: usize) -> Result<Vec<u8>> {
-    let mut length = [0u8; 4];
-    stream
-        .read_exact(&mut length)
-        .map_err(|error| AppError::Transport(format!("read encrypted peer length: {error}")))?;
-    let length = u32::from_be_bytes(length) as usize;
-    if length > maximum {
-        return Err(AppError::Protocol(format!(
-            "encrypted peer frame length {length} exceeds {maximum}"
-        )));
-    }
-    let mut payload = vec![0u8; length];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|error| AppError::Transport(format!("read encrypted peer frame: {error}")))?;
-    Ok(payload)
 }
 
 #[cfg(test)]

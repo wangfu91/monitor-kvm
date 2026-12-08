@@ -40,6 +40,10 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run the side-by-side USB handoff prototype.
+    #[cfg(all(feature = "edge", any(target_os = "macos", target_os = "windows")))]
+    #[command(subcommand)]
+    Edge(crate::edge::EdgeCommand),
     /// List monitor-control devices visible to this platform backend.
     List,
     /// Read the selected monitor's current USB upstream.
@@ -70,6 +74,23 @@ enum ProfileCommand {
 
 pub fn run() -> ExitCode {
     let cli = Cli::parse();
+    #[cfg(all(feature = "edge", any(target_os = "macos", target_os = "windows")))]
+    if let Command::Edge(command) = &cli.command {
+        let result = if cli.json || cli.config.is_some() || cli.profile.is_some() {
+            Err(AppError::ConfigInvalid(
+                "edge commands use their own options".into(),
+            ))
+        } else {
+            crate::edge::run(command)
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                output::print_error(&error, cli.json);
+                ExitCode::from(1)
+            }
+        };
+    }
     match execute(&cli) {
         Ok(command_output) => {
             output::print_success(&command_output, cli.json);
@@ -248,6 +269,8 @@ fn device_command(
         }
         Command::Doctor => doctor(config, config_path, profile, platform),
         Command::Profile { .. } => unreachable!("profile commands are handled before transport"),
+        #[cfg(all(feature = "edge", any(target_os = "macos", target_os = "windows")))]
+        Command::Edge(_) => unreachable!("edge commands are handled before transport"),
     }
 }
 

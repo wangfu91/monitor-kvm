@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+#[cfg(feature = "gui")]
 pub mod discovery;
+#[cfg(feature = "gui")]
 pub mod handoff;
 pub mod identity;
+#[cfg(feature = "gui")]
 pub mod key_store;
+#[cfg(feature = "gui")]
 pub mod noise;
+#[cfg(feature = "gui")]
 pub mod pairing;
+#[cfg(feature = "gui")]
 pub mod platform;
 pub mod platform_input;
+#[cfg(feature = "gui")]
 pub mod readiness;
+#[cfg(feature = "gui")]
 pub mod runtime;
 pub mod settings;
+#[cfg(feature = "gui")]
 pub mod startup;
 
 use serde::{Deserialize, Serialize};

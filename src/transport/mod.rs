@@ -9,13 +9,20 @@ use crate::{
     profile::MonitorProfile,
 };
 
-#[cfg(any(test, all(target_os = "macos", feature = "macos-hid")))]
+#[cfg(any(
+    test,
+    all(target_os = "macos", feature = "macos-hid"),
+    all(target_os = "windows", feature = "edge")
+))]
 pub mod lg_hid_protocol;
 
+#[cfg(any(
+    all(target_os = "macos", feature = "macos-hid"),
+    all(target_os = "windows", feature = "edge")
+))]
+pub(crate) mod lg_usb;
 #[cfg(all(target_os = "linux", feature = "linux-ddc"))]
 mod linux;
-#[cfg(all(target_os = "macos", feature = "macos-hid"))]
-mod macos;
 #[cfg(all(target_os = "windows", feature = "windows-ddc"))]
 mod windows;
 
@@ -54,7 +61,7 @@ pub fn platform_transport() -> Result<Box<dyn PlatformTransport>> {
     }
     #[cfg(all(target_os = "macos", feature = "macos-hid"))]
     {
-        return Ok(Box::new(macos::MacTransport));
+        return Ok(Box::new(lg_usb::LgUsbTransport));
     }
     #[cfg(all(target_os = "windows", feature = "windows-ddc"))]
     {

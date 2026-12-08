@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::{thread, time::Duration};
+
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 use crate::{
@@ -15,9 +17,39 @@ use super::{
     select_one, selector_matches,
 };
 
-pub struct MacTransport;
+pub(crate) struct LgUsbTransport;
 
-struct MacDevice {
+#[cfg(feature = "edge")]
+pub(crate) struct LgUsbPresence(HidApi);
+
+#[cfg(feature = "edge")]
+impl LgUsbPresence {
+    pub(crate) fn new() -> Result<Self> {
+        HidApi::new()
+            .map(Self)
+            .map_err(|error| map_hid_error("initialize HIDAPI", error))
+    }
+
+    pub(crate) fn is_present(&mut self, profile: &MonitorProfile) -> Result<bool> {
+        let matcher = &profile.matchers.macos;
+        self.0
+            .reset_devices()
+            .and_then(|()| self.0.add_devices(matcher.vendor_id, matcher.product_id))
+            .map_err(|error| map_hid_error("enumerate the LG USB control interface", error))?;
+        let mut controls = self
+            .0
+            .device_list()
+            .filter(|device| matches(device, profile));
+        Ok(controls.next().is_some() && controls.next().is_none())
+    }
+}
+
+#[cfg(target_os = "macos")]
+const BACKEND: &str = "macos-lg-hid";
+#[cfg(target_os = "windows")]
+const BACKEND: &str = "windows-lg-hid";
+
+struct LgUsbDevice {
     device: HidDevice,
 }
 
@@ -35,26 +67,30 @@ fn map_hid_error(context: &str, error: impl std::fmt::Display) -> AppError {
 
 fn descriptor(device: &DeviceInfo, profile: &MonitorProfile) -> DeviceDescriptor {
     DeviceDescriptor {
-        backend: "macos-hid".into(),
+        backend: BACKEND.into(),
         backend_id: device.path().to_string_lossy().into_owned(),
         manufacturer: device.manufacturer_string().map(str::to_owned),
         model: device.product_string().map(str::to_owned),
         serial: device.serial_number().map(str::to_owned),
-        profile_match: profile.matches_macos(
-            device.vendor_id(),
-            device.product_id(),
-            device.usage_page(),
-            device.usage(),
-            device.product_string(),
-        ),
+        profile_match: matches(device, profile),
     }
+}
+
+fn matches(device: &DeviceInfo, profile: &MonitorProfile) -> bool {
+    profile.matches_lg_hid(
+        device.vendor_id(),
+        device.product_id(),
+        device.usage_page(),
+        device.usage(),
+        device.product_string(),
+    )
 }
 
 fn send(device: &HidDevice, report: &[u8]) -> Result<()> {
     let written = device
         .write(report)
         .map_err(|error| map_hid_error("write LG HID report", error))?;
-    if written != report.len() {
+    if written < report.len() || (cfg!(target_os = "macos") && written != report.len()) {
         return Err(AppError::Transport(format!(
             "short LG HID write: wrote {written} of {} bytes; outcome is indeterminate and will not be retried",
             report.len()
@@ -71,6 +107,7 @@ fn indeterminate_set_error(phase: &str, error: AppError) -> AppError {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_expected_set_disconnect(error: &AppError) -> bool {
     let AppError::Transport(message) = error else {
         return false;
@@ -83,28 +120,39 @@ fn is_expected_set_disconnect(error: &AppError) -> bool {
     message.to_ascii_lowercase().contains("(0xe00002ed)")
 }
 
-impl KvmDevice for MacDevice {
+impl KvmDevice for LgUsbDevice {
     fn read_vcp(&mut self, code: u8) -> Result<VcpReading> {
         let frames = get_vcp_frames(code)?;
         send(&self.device, &frames.submit)?;
+        // Give the monitor's USB-to-DDC bridge time to prepare a Get reply.
+        thread::sleep(Duration::from_millis(45));
         send(&self.device, &frames.request_reply)?;
         let mut report = [0; REPORT_LEN];
-        let count = self
-            .device
-            .read_timeout(&mut report, 1000)
-            .map_err(|error| map_hid_error("read LG HID response", error))?;
-        if count == 0 {
-            return Err(AppError::Transport(
-                "timed out waiting for the LG Get VCP response".into(),
-            ));
+        let mut last_error = None;
+        for _ in 0..5 {
+            let count = self
+                .device
+                .read_timeout(&mut report, 350)
+                .map_err(|error| map_hid_error("read LG HID response", error))?;
+            if count == 0 {
+                break;
+            }
+            match parse_get_vcp(&report[..count], code) {
+                Ok(reading) => return Ok(reading),
+                // A USB bridge can emit a non-DDC report before the requested reply.
+                Err(error) => last_error = Some(error),
+            }
         }
-        parse_get_vcp(&report[..count], code)
+        Err(last_error.unwrap_or_else(|| {
+            AppError::Transport("timed out waiting for the LG Get VCP response".into())
+        }))
     }
 
     fn write_vcp_once(&mut self, code: u8, value: u16) -> Result<WriteReceipt> {
         let frames = set_vcp_frames(code, value)?;
         send(&self.device, &frames.submit)
             .map_err(|error| indeterminate_set_error("send LG Set submit report", error))?;
+        #[cfg(target_os = "macos")]
         if let Err(error) = send(&self.device, &frames.request_reply)
             && !is_expected_set_disconnect(&error)
         {
@@ -116,9 +164,9 @@ impl KvmDevice for MacDevice {
     }
 }
 
-impl PlatformTransport for MacTransport {
+impl PlatformTransport for LgUsbTransport {
     fn name(&self) -> &'static str {
-        "macos-lg-hid"
+        BACKEND
     }
 
     fn list_devices(&self, profile: &MonitorProfile) -> Result<Vec<DeviceDescriptor>> {
@@ -150,7 +198,7 @@ impl PlatformTransport for MacTransport {
         let device = device_info
             .open_device(&api)
             .map_err(|error| map_hid_error("open LG monitor control interface", error))?;
-        Ok((info, Box::new(MacDevice { device })))
+        Ok((info, Box::new(LgUsbDevice { device })))
     }
 
     fn diagnostic_notes(&self, profile: &MonitorProfile) -> Vec<DiagnosticNote> {
@@ -173,7 +221,7 @@ impl PlatformTransport for MacTransport {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

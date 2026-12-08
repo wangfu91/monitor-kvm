@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::sync::mpsc::Receiver;
+use std::{sync::mpsc::Receiver, time::Instant};
 
 use crate::error::{AppError, Result};
 
@@ -17,6 +17,7 @@ pub struct PointerMotion {
     pub delta_y: i32,
     pub modifier_pressed: bool,
     pub escape_pressed: bool,
+    pub observed_at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +35,13 @@ pub struct InputService {
 
 impl InputService {
     pub fn start(modifier: HandoffModifier, shortcut: Shortcut) -> Result<Self> {
-        let (inner, events) = platform::PlatformInputService::start(modifier, shortcut)?;
+        let (inner, events) = platform::PlatformInputService::start(modifier, Some(shortcut))?;
+        Ok(Self { inner, events })
+    }
+
+    pub fn start_pointer_only() -> Result<Self> {
+        let (inner, events) =
+            platform::PlatformInputService::start(HandoffModifier::Control, None)?;
         Ok(Self { inner, events })
     }
 
@@ -62,6 +69,24 @@ pub fn place_cursor(
     platform::place_cursor(x, y)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use core_graphics::{display::CGDisplay, geometry::CGPoint};
+        CGDisplay::warp_mouse_cursor_position(CGPoint::new(x.into(), y.into())).map_err(|error| {
+            AppError::Transport(format!("macOS could not position the cursor: {error}"))
+        })
+    }
+    #[cfg(target_os = "windows")]
+    platform::place_cursor(x, y)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn control_pressed() -> bool {
+    platform::control_pressed()
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use std::{
@@ -83,10 +108,11 @@ mod platform {
                 GetRawInputData,
                 KeyboardAndMouse::{
                     GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-                    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_SHIFT,
+                    RegisterHotKey, UnregisterHotKey, VK_CONTROL, VK_ESCAPE, VK_LBUTTON,
+                    VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
                 },
-                RAWINPUT, RAWINPUTDEVICE, RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE,
-                RegisterRawInputDevices,
+                MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RID_INPUT, RIDEV_INPUTSINK,
+                RIM_TYPEMOUSE, RegisterRawInputDevices,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -112,17 +138,18 @@ mod platform {
     struct WindowState {
         events: Sender<InputEvent>,
         modifier: HandoffModifier,
-        shortcut: Shortcut,
-        shortcut_vk: u32,
+        shortcut: Option<(Shortcut, u32)>,
         shortcut_armed: bool,
     }
 
     impl PlatformInputService {
         pub(super) fn start(
             modifier: HandoffModifier,
-            shortcut: Shortcut,
+            shortcut: Option<Shortcut>,
         ) -> Result<(Self, Receiver<InputEvent>)> {
-            let shortcut_vk = virtual_key(&shortcut)?;
+            let shortcut = shortcut
+                .map(|shortcut| virtual_key(&shortcut).map(|key| (shortcut, key)))
+                .transpose()?;
             let hwnd = Arc::new(AtomicIsize::new(0));
             let worker_hwnd = hwnd.clone();
             let (events_tx, events_rx) = mpsc::channel();
@@ -130,14 +157,8 @@ mod platform {
             let worker = thread::Builder::new()
                 .name("monitor-kvm-input".into())
                 .spawn(move || {
-                    let result = run_message_window(
-                        worker_hwnd,
-                        events_tx,
-                        modifier,
-                        shortcut,
-                        shortcut_vk,
-                        &ready_tx,
-                    );
+                    let result =
+                        run_message_window(worker_hwnd, events_tx, modifier, shortcut, &ready_tx);
                     if let Err(error) = result {
                         let _ = ready_tx.try_send(Err(error));
                     }
@@ -186,8 +207,7 @@ mod platform {
         published_hwnd: Arc<AtomicIsize>,
         events: Sender<InputEvent>,
         modifier: HandoffModifier,
-        shortcut: Shortcut,
-        shortcut_vk: u32,
+        shortcut: Option<(Shortcut, u32)>,
         ready: &mpsc::SyncSender<Result<()>>,
     ) -> Result<()> {
         let class_name = wide("monitor-kvm-input-window");
@@ -235,7 +255,6 @@ mod platform {
             events,
             modifier,
             shortcut,
-            shortcut_vk,
             shortcut_armed: false,
         });
         unsafe {
@@ -259,17 +278,19 @@ mod platform {
             return Err(last_error("register Windows raw mouse input"));
         }
 
-        let hotkey_modifiers = modifiers(&state.shortcut) | MOD_NOREPEAT;
-        if unsafe { RegisterHotKey(hwnd, HOTKEY_ID, hotkey_modifiers, shortcut_vk) } == 0 {
-            let code = unsafe { GetLastError() };
-            let _ = state
-                .events
-                .send(InputEvent::ShortcutRegistrationFailed(format!(
-                    "The shortcut is already in use (Windows error {code})"
-                )));
-        }
-        unsafe {
-            SetTimer(hwnd, RELEASE_TIMER_ID, 16, None);
+        if let Some((shortcut, shortcut_vk)) = &state.shortcut {
+            let hotkey_modifiers = modifiers(shortcut) | MOD_NOREPEAT;
+            if unsafe { RegisterHotKey(hwnd, HOTKEY_ID, hotkey_modifiers, *shortcut_vk) } == 0 {
+                let code = unsafe { GetLastError() };
+                let _ = state
+                    .events
+                    .send(InputEvent::ShortcutRegistrationFailed(format!(
+                        "The shortcut is already in use (Windows error {code})"
+                    )));
+            }
+            unsafe {
+                SetTimer(hwnd, RELEASE_TIMER_ID, 16, None);
+            }
         }
         published_hwnd.store(hwnd as isize, Ordering::Release);
         ready.send(Ok(())).map_err(|_| {
@@ -366,16 +387,24 @@ mod platform {
             delta_x: mouse.lLastX,
             delta_y: mouse.lLastY,
             modifier_pressed: modifier_down(state.modifier),
-            escape_pressed: key_down(VK_ESCAPE),
+            escape_pressed: key_down(VK_ESCAPE)
+                || (state.shortcut.is_none()
+                    && (mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0
+                        || [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                            .into_iter()
+                            .any(key_down))),
+            observed_at: Instant::now(),
         };
         let _ = state.events.send(InputEvent::PointerMotion(event));
     }
 
     fn shortcut_released(state: &WindowState) -> bool {
-        !key_down(state.shortcut_vk as u16)
-            && (!state.shortcut.control || !key_down(VK_CONTROL))
-            && (!state.shortcut.alt_option || !key_down(VK_MENU))
-            && (!state.shortcut.shift || !key_down(VK_SHIFT))
+        state.shortcut.as_ref().is_some_and(|(shortcut, key)| {
+            !key_down(*key as u16)
+                && (!shortcut.control || !key_down(VK_CONTROL))
+                && (!shortcut.alt_option || !key_down(VK_MENU))
+                && (!shortcut.shift || !key_down(VK_SHIFT))
+        })
     }
 
     fn modifier_down(modifier: HandoffModifier) -> bool {
@@ -388,6 +417,10 @@ mod platform {
 
     fn key_down(key: u16) -> bool {
         (unsafe { GetAsyncKeyState(key as i32) } as u16 & KEY_DOWN_MASK) != 0
+    }
+
+    pub(super) fn control_pressed() -> bool {
+        key_down(VK_CONTROL)
     }
 
     fn modifiers(shortcut: &Shortcut) -> u32 {
@@ -465,9 +498,11 @@ mod platform {
     impl PlatformInputService {
         pub(super) fn start(
             modifier: HandoffModifier,
-            shortcut: Shortcut,
+            shortcut: Option<Shortcut>,
         ) -> Result<(Self, Receiver<InputEvent>)> {
-            let shortcut_keycode = keycode_for(&shortcut)?;
+            let shortcut = shortcut
+                .map(|shortcut| keycode_for(&shortcut).map(|key| (shortcut, key)))
+                .transpose()?;
             let stop = Arc::new(AtomicBool::new(false));
             let worker_stop = stop.clone();
             let (events_tx, events_rx) = mpsc::channel();
@@ -475,14 +510,8 @@ mod platform {
             let worker = thread::Builder::new()
                 .name("monitor-kvm-event-tap".into())
                 .spawn(move || {
-                    let result = run_event_tap(
-                        worker_stop,
-                        events_tx,
-                        modifier,
-                        shortcut,
-                        shortcut_keycode,
-                        &ready_tx,
-                    );
+                    let result =
+                        run_event_tap(worker_stop, events_tx, modifier, shortcut, &ready_tx);
                     if let Err(error) = result {
                         let _ = ready_tx.try_send(Err(error));
                     }
@@ -526,24 +555,28 @@ mod platform {
         stop: Arc<AtomicBool>,
         events: Sender<InputEvent>,
         modifier: HandoffModifier,
-        shortcut: Shortcut,
-        shortcut_keycode: u16,
+        shortcut: Option<(Shortcut, u16)>,
         ready: &mpsc::SyncSender<Result<()>>,
     ) -> Result<()> {
         let state = std::sync::Mutex::new(TapState::default());
+        let mut event_types = vec![
+            CGEventType::MouseMoved,
+            CGEventType::LeftMouseDragged,
+            CGEventType::RightMouseDragged,
+            CGEventType::OtherMouseDragged,
+        ];
+        if shortcut.is_some() {
+            event_types.extend([
+                CGEventType::KeyDown,
+                CGEventType::KeyUp,
+                CGEventType::FlagsChanged,
+            ]);
+        }
         let tap = CGEventTap::new(
             CGEventTapLocation::HID,
             CGEventTapPlacement::HeadInsertEventTap,
             CGEventTapOptions::ListenOnly,
-            vec![
-                CGEventType::MouseMoved,
-                CGEventType::LeftMouseDragged,
-                CGEventType::RightMouseDragged,
-                CGEventType::OtherMouseDragged,
-                CGEventType::KeyDown,
-                CGEventType::KeyUp,
-                CGEventType::FlagsChanged,
-            ],
+            event_types,
             move |_proxy, event_type, event| {
                 let mut state = state
                     .lock()
@@ -552,8 +585,7 @@ mod platform {
                     &events,
                     &mut state,
                     modifier,
-                    &shortcut,
-                    shortcut_keycode,
+                    shortcut.as_ref(),
                     event_type,
                     event,
                 );
@@ -566,7 +598,7 @@ mod platform {
                     .into(),
             )
         })?;
-        let source = tap.mach_port().create_runloop_source(0).ok_or_else(|| {
+        let source = tap.mach_port().create_runloop_source(0).map_err(|_| {
             AppError::Transport("create macOS input event-tap run-loop source".into())
         })?;
         let run_loop = CFRunLoop::get_current();
@@ -590,8 +622,7 @@ mod platform {
         events: &Sender<InputEvent>,
         state: &mut TapState,
         modifier: HandoffModifier,
-        shortcut: &Shortcut,
-        shortcut_keycode: u16,
+        shortcut: Option<&(Shortcut, u16)>,
         event_type: CGEventType,
         event: &CGEvent,
     ) {
@@ -608,16 +639,21 @@ mod platform {
                     delta_x: event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X) as i32,
                     delta_y: event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y) as i32,
                     modifier_pressed: modifier_flag(modifier, flags),
-                    escape_pressed: state.escape_down,
+                    escape_pressed: state.escape_down
+                        || (shortcut.is_none() && !matches!(event_type, CGEventType::MouseMoved)),
+                    observed_at: Instant::now(),
                 }));
             }
             CGEventType::KeyDown => {
+                let Some((shortcut, shortcut_keycode)) = shortcut else {
+                    return;
+                };
                 let keycode =
                     event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
                 if keycode == KeyCode::ESCAPE {
                     state.escape_down = true;
                 }
-                if keycode == shortcut_keycode {
+                if keycode == *shortcut_keycode {
                     state.shortcut_key_down = true;
                     let repeat =
                         event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
@@ -628,17 +664,24 @@ mod platform {
                 }
             }
             CGEventType::KeyUp => {
+                let Some((shortcut, shortcut_keycode)) = shortcut else {
+                    return;
+                };
                 let keycode =
                     event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
                 if keycode == KeyCode::ESCAPE {
                     state.escape_down = false;
                 }
-                if keycode == shortcut_keycode {
+                if keycode == *shortcut_keycode {
                     state.shortcut_key_down = false;
                 }
                 maybe_release_shortcut(events, state, shortcut, flags);
             }
-            CGEventType::FlagsChanged => maybe_release_shortcut(events, state, shortcut, flags),
+            CGEventType::FlagsChanged => {
+                if let Some((shortcut, _)) = shortcut {
+                    maybe_release_shortcut(events, state, shortcut, flags);
+                }
+            }
             _ => {}
         }
     }
@@ -664,6 +707,16 @@ mod platform {
             HandoffModifier::AltOption => flags.contains(CGEventFlags::CGEventFlagAlternate),
             HandoffModifier::Shift => flags.contains(CGEventFlags::CGEventFlagShift),
         }
+    }
+
+    pub(super) fn control_pressed() -> bool {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGEventSourceFlagsState(state_id: CGEventSourceStateID) -> u64;
+        }
+
+        let flags = unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) };
+        flags & CGEventFlags::CGEventFlagControl.bits() != 0
     }
 
     fn shortcut_flags_down(shortcut: &Shortcut, flags: CGEventFlags) -> bool {
@@ -751,7 +804,7 @@ mod platform {
     impl PlatformInputService {
         pub(super) fn start(
             _modifier: HandoffModifier,
-            _shortcut: Shortcut,
+            _shortcut: Option<Shortcut>,
         ) -> Result<(Self, Receiver<InputEvent>)> {
             Err(AppError::ConfigInvalid(
                 "GUI input observation supports macOS and Windows only".into(),

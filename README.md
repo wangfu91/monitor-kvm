@@ -87,6 +87,47 @@ cargo run --all-features --bin monitor-kvm-gui
 
 This preview is not ready for end-user distribution or unattended hardware use. See the [approved product specification](docs/gui-v1-product-specification.md) and [implementation status](docs/gui-v1-implementation-status.md) for the remaining Mac–Windows hardware and release validation.
 
+### Side-by-side prototype
+
+Run one foreground agent on each computer. Hold Ctrl and move toward the Mac's
+right screen edge or the Windows PC's left screen edge to hand off the real USB
+keyboard and mouse. The computer currently holding the keyboard and mouse sends
+one guarded USB HID command to the LG DualUp. The two agents switch USB upstream
+VCP `0x55` and preserve the video inputs. The switching works with the Mac on
+USB-C and Windows on USB-B, without a network session or an HDMI control path.
+After a handoff, the receiving computer waits for the local LG USB control
+interface to be present for one second before it accepts another gesture. Ctrl
+must be released and pressed again before the next handoff. A failed attempt
+also restarts the wait, and a gesture during the wait is discarded.
+
+Build with `cargo build --locked --features edge --bin monitor-kvm` on both
+computers. Use `monitor-kvm edge displays` to find the cursor display IDs. For
+example, if Samsung is display `1` on the Mac, start the agents with:
+
+```sh
+./target/debug/monitor-kvm edge mac --display 1
+```
+
+```powershell
+.\target\debug\monitor-kvm.exe edge windows
+```
+
+The default is the Mac's rightmost display and the Windows PC's leftmost display.
+Repeat `--display` only for vertically stacked cursor regions with matching
+horizontal bounds. Run from an interactive desktop, with macOS Input Monitoring
+permission for the Mac agent. To check the local HID path on the computer that
+currently owns the keyboard and mouse, use `monitor-kvm edge status`.
+`monitor-kvm edge switch-to-peer` sends one guarded USB handoff without a gesture.
+Stop either agent with Ctrl+C. The monitor's joystick also works for manual handoff.
+
+For optional cursor placement at the corresponding height, use the same LAN key
+file on both computers. Generate it with `umask 077; openssl rand -hex 32 >
+"$HOME/monitor-kvm-edge.key"` and copy it privately to Windows. Add
+`--listen 192.168.1.20:44555 --key-file PATH` on the Mac and
+`--mac 192.168.1.20:44555 --key-file PATH` on Windows, using the Mac's LAN address
+and each computer's local key path. Cursor updates are sent after a USB switch.
+USB handoffs continue when the optional peer is disconnected.
+
 ### Install from a clone
 
 After building and testing a trusted checkout, install the current binary into

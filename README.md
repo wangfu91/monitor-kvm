@@ -99,6 +99,8 @@ After a handoff, the receiving computer waits for the local LG USB control
 interface to be present for one second before it accepts another gesture. Ctrl
 must be released and pressed again before the next handoff. A failed attempt
 also restarts the wait, and a gesture during the wait is discarded.
+The agent normally reads and verifies the upstream during that wait. At the
+edge it sends the Set on the same USB connection and logs the command time.
 
 Build with `cargo build --locked --features edge --bin monitor-kvm` on both
 computers. Use `monitor-kvm edge displays` to find the cursor display IDs. For

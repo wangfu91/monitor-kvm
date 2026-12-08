@@ -2,6 +2,9 @@
 
 use std::{thread, time::Duration};
 
+#[cfg(feature = "edge")]
+use std::ffi::CStr;
+
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 use crate::{
@@ -30,7 +33,7 @@ impl LgUsbPresence {
             .map_err(|error| map_hid_error("initialize HIDAPI", error))
     }
 
-    pub(crate) fn is_present(&mut self, profile: &MonitorProfile) -> Result<bool> {
+    pub(crate) fn control_path(&mut self, profile: &MonitorProfile) -> Result<Option<&CStr>> {
         let matcher = &profile.matchers.macos;
         self.0
             .reset_devices()
@@ -40,7 +43,16 @@ impl LgUsbPresence {
             .0
             .device_list()
             .filter(|device| matches(device, profile));
-        Ok(controls.next().is_some() && controls.next().is_none())
+        let path = controls.next().map(DeviceInfo::path);
+        Ok(path.filter(|_| controls.next().is_none()))
+    }
+
+    pub(crate) fn open_control(&self, path: &CStr) -> Result<Box<dyn KvmDevice>> {
+        let device = self
+            .0
+            .open_path(path)
+            .map_err(|error| map_hid_error("open LG monitor control interface", error))?;
+        Ok(Box::new(LgUsbDevice { device }))
     }
 }
 

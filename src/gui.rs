@@ -211,6 +211,7 @@ struct AppView {
     logo: std::sync::Arc<gpui::Image>,
     wallpaper: std::sync::Arc<gpui::Image>,
     digits: String,
+    pin_focus: gpui::FocusHandle,
 }
 
 struct PreviewView;
@@ -261,6 +262,7 @@ impl AppView {
         .detach();
         Self {
             digits: String::new(),
+            pin_focus: cx.focus_handle(),
             page: Page::Handoff,
             modifier_picker: false,
             last_modifier: HandoffModifier::Control,
@@ -551,34 +553,66 @@ impl AppView {
                     controls.child(format!("Enter {pin} on Windows (valid for two minutes)"));
             }
         } else {
-            controls = controls.child(format!(
-                "Enter the Mac PIN: {}",
-                "•".repeat(self.digits.len())
-            ));
-            let mut keypad = div().flex().gap_2();
-            for digit in 0..10usize {
-                keypad = keypad.child(
-                    div()
-                        .id(("digit", digit))
-                        .px_2()
-                        .cursor_pointer()
-                        .child(digit.to_string())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.digits.push(char::from(b'0' + digit as u8));
-                            if this.digits.len() == 6 {
-                                let pin = std::mem::take(&mut this.digits);
-                                this.command(AgentCommand::EnterPin(pin), cx);
+            let empty = self.digits.is_empty();
+            controls = controls.child("Enter the Mac PIN").child(
+                div()
+                    .id("pairing-pin")
+                    .track_focus(&self.pin_focus)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .focus(|field| field.border_color(rgb(ACCENT)))
+                    .bg(rgb(SURFACE))
+                    .px_3()
+                    .py_2()
+                    .w(px(160.))
+                    .text_color(rgb(if empty { MUTED } else { INK }))
+                    .child(if empty {
+                        "6-digit PIN".into()
+                    } else {
+                        "•".repeat(self.digits.len())
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| window.focus(&this.pin_focus, cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = &event.keystroke;
+                        if key.modifiers.alt || key.modifiers.platform {
+                            return;
+                        }
+                        if key.modifiers.control {
+                            if key.key != "v" || key.modifiers.shift {
+                                return;
                             }
-                            cx.notify();
-                        })),
-                );
-            }
-            controls = controls.child(keypad.child(option_button("Clear", false).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.digits.clear();
-                    cx.notify();
-                }),
-            )));
+                            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                            else {
+                                return;
+                            };
+                            let pin = text.trim();
+                            if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+                                return;
+                            }
+                            this.digits = pin.to_owned();
+                        } else if key.key == "backspace" {
+                            this.digits.pop();
+                        } else if key.key == "escape" {
+                            this.digits.clear();
+                        } else {
+                            let digit = key.key_char.as_deref().unwrap_or(&key.key);
+                            if digit.len() != 1
+                                || !digit.as_bytes()[0].is_ascii_digit()
+                                || event.is_held
+                            {
+                                return;
+                            }
+                            this.digits.push_str(digit);
+                        }
+                        if this.digits.len() == 6 {
+                            let pin = std::mem::take(&mut this.digits);
+                            this.command(AgentCommand::EnterPin(pin), cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            );
         }
         controls
     }
@@ -626,7 +660,15 @@ impl Render for AppView {
                     .hover(|d| d.bg(rgb(0x494044)))
                     .child(symbol)
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if page == Page::Pairing
+                            && !snapshot.has_peer_trust
+                            && snapshot.local.platform != PlatformKind::Macos
+                        {
+                            window.focus(&this.pin_focus, cx);
+                        } else {
+                            this.digits.clear();
+                        }
                         this.page = page;
                         this.modifier_picker = false;
                         cx.notify();

@@ -130,6 +130,7 @@ struct AppView {
     wallpaper: std::sync::Arc<gpui::Image>,
     digits: String,
     pin_focus: gpui::FocusHandle,
+    pin_visible: bool,
 }
 
 struct PreviewView;
@@ -181,6 +182,7 @@ impl AppView {
         Self {
             digits: String::new(),
             pin_focus: cx.focus_handle(),
+            pin_visible: false,
             page: Page::Handoff,
             modifier_picker: false,
             last_modifier: HandoffModifier::Control,
@@ -547,8 +549,18 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = cx.global::<RuntimeGlobal>().runtime.snapshot();
+        let pin_visible = self.page == Page::Pairing
+            && !snapshot.has_peer_trust
+            && snapshot.local.platform != PlatformKind::Macos;
+        if pin_visible && !self.pin_visible {
+            window.focus(&self.pin_focus, cx);
+        } else if !pin_visible {
+            self.digits.clear();
+        }
+        self.pin_visible = pin_visible;
+
         let paired = snapshot.peer.as_ref().is_some_and(|p| p.connected);
         let mut sidebar = div()
             .w(px(148.))
@@ -579,13 +591,8 @@ impl Render for AppView {
                     .child(symbol)
                     .child(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if page == Page::Pairing
-                            && !snapshot.has_peer_trust
-                            && snapshot.local.platform != PlatformKind::Macos
-                        {
+                        if this.page == page && this.pin_visible {
                             window.focus(&this.pin_focus, cx);
-                        } else {
-                            this.digits.clear();
                         }
                         this.page = page;
                         this.modifier_picker = false;
@@ -614,8 +621,8 @@ impl Render for AppView {
                 body = body
                     .child(self.layout(
                         &snapshot,
-                        f32::from(_window.viewport_size().width) - 194.,
-                        (f32::from(_window.viewport_size().height) - 290.).clamp(250., 440.),
+                        f32::from(window.viewport_size().width) - 194.,
+                        (f32::from(window.viewport_size().height) - 290.).clamp(250., 440.),
                         cx,
                     ))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(

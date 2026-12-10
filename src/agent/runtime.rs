@@ -719,23 +719,18 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         AgentCommand::GeneratePin | AgentCommand::EnterPin(_) => {}
 
         AgentCommand::ArrangeDisplay(id, position) => {
+            let first_layout = state.settings.local_position.is_none();
             state.settings.display_id = Some(id);
             state.settings.local_position = Some(position);
             settings::save(&state.settings, &state.settings_path)?;
-            if let Err(error) = startup::set_enabled(state.settings.launch_at_login) {
-                state.last_action = Some(format!("Could not update launch at login: {error}"));
-            }
             state.handoff = Some(HandoffMachine::new(position, GestureConfig::default()));
-            if state
-                .last_action
-                .as_deref()
-                .is_none_or(|action| !action.starts_with("Could not update launch at login"))
-            {
-                state.last_action = Some(format!(
-                    "{} is now the {} picture",
-                    computer_name(state.platform),
-                    position_name(position)
-                ));
+            state.last_action = Some(format!(
+                "{} is now the {} picture",
+                computer_name(state.platform),
+                position_name(position)
+            ));
+            if first_layout {
+                apply_initial_login_preference(state);
             }
         }
         AgentCommand::ToggleEdgePause => {
@@ -784,6 +779,12 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         AgentCommand::Shutdown => return Ok(true),
     }
     Ok(false)
+}
+
+fn apply_initial_login_preference(state: &mut AgentState) {
+    if let Err(error) = startup::set_enabled(state.settings.launch_at_login) {
+        state.last_action = Some(format!("Could not update launch at login: {error}"));
+    }
 }
 
 fn choose_peer(state: &mut AgentState) {
@@ -980,10 +981,14 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                     && position.is_some())
             {
                 reset_handoff(state);
+                let first_layout = state.settings.local_position.is_none() && position.is_some();
                 state.settings.layout_revision = revision;
                 state.settings.local_position = position.map(PicturePosition::opposite);
                 apply_modifier(state, modifier);
                 settings::save(&state.settings, &state.settings_path)?;
+                if first_layout {
+                    apply_initial_login_preference(state);
+                }
                 state.handoff = state
                     .settings
                     .local_position

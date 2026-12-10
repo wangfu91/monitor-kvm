@@ -135,11 +135,33 @@ impl HandoffDirection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SwitchReadiness {
+    Unavailable,
+    ManualOnly,
+    ManualAndEdge,
+}
+
+impl SwitchReadiness {
+    pub fn allows_manual(self) -> bool {
+        self != Self::Unavailable
+    }
+
+    pub fn new(available: bool, edge_paused: bool) -> Self {
+        match (available, edge_paused) {
+            (false, _) => Self::Unavailable,
+            (true, true) => Self::ManualOnly,
+            (true, false) => Self::ManualAndEdge,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum AgentMessage {
     Heartbeat {
-        ready: bool,
+        ready: SwitchReadiness,
         position: Option<PicturePosition>,
         revision: (u64, u8),
         modifier: super::settings::HandoffModifier,
@@ -435,6 +457,31 @@ mod tests {
         .unwrap();
         assert!(session.confirm_pin("000112", true).is_err());
         assert!(worker.join().unwrap());
+    }
+
+    #[test]
+    fn paused_peer_advertises_manual_switching_only() {
+        for (available, paused, expected) in [
+            (true, true, SwitchReadiness::ManualOnly),
+            (true, false, SwitchReadiness::ManualAndEdge),
+            (false, true, SwitchReadiness::Unavailable),
+            (false, false, SwitchReadiness::Unavailable),
+        ] {
+            let heartbeat = AgentMessage::Heartbeat {
+                ready: SwitchReadiness::new(available, paused),
+                position: None,
+                revision: (0, 0),
+                modifier: super::super::settings::HandoffModifier::Control,
+                sequence: 1,
+            };
+            let wire = serde_json::to_vec(&heartbeat).unwrap();
+            let AgentMessage::Heartbeat { ready, .. } = serde_json::from_slice(&wire).unwrap()
+            else {
+                panic!("expected heartbeat")
+            };
+            assert_eq!(ready, expected);
+            assert_eq!(ready.allows_manual(), available);
+        }
     }
 
     #[test]

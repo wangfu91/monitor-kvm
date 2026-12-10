@@ -22,12 +22,11 @@ use super::{
     identity::{DisplayIdentity, LogicalBounds},
     key_store::{self, PeerTrust},
     noise::{
-        AgentMessage, HandoffDirection, PeerHello, SecureTransport, StaticKeypair, TrustDecision,
-        initiate, public_key_string, respond, verify_peer_trust,
+        AgentMessage, HandoffDirection, PeerHello, SecureTransport, StaticKeypair, SwitchReadiness,
+        TrustDecision, initiate, public_key_string, respond, verify_peer_trust,
     },
     pairing::{
-        AGENT_PROTOCOL_VERSION, CandidateError, DUALUP_PROFILE_ID, PeerAdvertisement,
-        select_unambiguous_candidate,
+        CandidateError, PeerAdvertisement, eligible_candidates, select_unambiguous_candidate,
     },
     platform,
     platform_input::{InputEvent, InputService, PointerMotion, place_cursor},
@@ -75,6 +74,7 @@ pub struct AgentSnapshot {
     pub display_choices: Vec<(String, LogicalBounds)>,
     pub display_id: Option<String>,
     pub modifier: HandoffModifier,
+    pub has_peer_trust: bool,
     pub pairing_pin: Option<String>,
     pub edge_paused: bool,
     pub launch_at_login: bool,
@@ -106,6 +106,7 @@ impl AgentSnapshot {
             display_choices: vec![],
             display_id: None,
             modifier: HandoffModifier::Control,
+            has_peer_trust: false,
             pairing_pin: None,
             edge_paused: false,
             launch_at_login: true,
@@ -279,7 +280,7 @@ struct AgentState {
     peers: HashMap<String, DiscoveredPeer>,
     peer: Option<PeerAdvertisement>,
     peer_connected: bool,
-    peer_ready: bool,
+    peer_ready: SwitchReadiness,
     peer_position: Option<PicturePosition>,
     peer_key_matches: bool,
     last_action: Option<String>,
@@ -385,7 +386,7 @@ fn run_agent_inner(
         peers: HashMap::new(),
         peer: None,
         peer_connected: false,
-        peer_ready: false,
+        peer_ready: SwitchReadiness::Unavailable,
         peer_position: None,
         peer_key_matches: true,
         last_action: startup_error.or(kvm_error),
@@ -487,7 +488,10 @@ fn drain_input(state: &mut AgentState) {
                 state.last_action = Some(error);
             }
             InputEvent::ShortcutReleased => {
-                if state.peer_connected && peer_ready_recent(state) && state.kvm_available {
+                if state.peer_connected
+                    && peer_readiness(state).allows_manual()
+                    && state.kvm_available
+                {
                     switch_to_peer(state);
                 } else {
                     state.last_action =
@@ -537,13 +541,13 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
     {
         state.last_edge_trace = Some(Instant::now());
         eprintln!(
-            "Edge sample distance={distance_from_shared_edge} age_ms={} inside={inside_display} modifier={} receive_guard={} usb={} connected={} peer_ready={} local_ready={} paused={}",
+            "Edge sample distance={distance_from_shared_edge} age_ms={} inside={inside_display} modifier={} receive_guard={} usb={} connected={} peer_ready={} local_ready={:?} paused={}",
             motion.observed_at.elapsed().as_millis(),
             motion.modifier_pressed,
             state.received_at_edge,
             state.kvm_available,
             state.peer_connected,
-            peer_ready_recent(state),
+            peer_readiness(state).allows_manual(),
             local_ready(state),
             state.settings.edge_paused
         );
@@ -562,10 +566,9 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
         && state.kvm_available
         && corner_safe
         && state.settings.edge_enabled
-        && !state.settings.edge_paused
         && state.peer_connected
-        && peer_ready_recent(state)
-        && local_ready(state);
+        && peer_readiness(state) == SwitchReadiness::ManualAndEdge
+        && local_ready(state) == SwitchReadiness::ManualAndEdge;
     let sample = PointerSample {
         edge_fraction: along / (span - 1.0).max(1.0),
         distance_from_shared_edge,
@@ -760,7 +763,8 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
             }
         }
         AgentCommand::SwitchToPeer => {
-            if state.peer_connected && peer_ready_recent(state) && state.kvm_available {
+            if state.peer_connected && peer_readiness(state).allows_manual() && state.kvm_available
+            {
                 switch_to_peer(state);
             } else {
                 state.last_action =
@@ -770,6 +774,10 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         AgentCommand::ResetPeerTrust => {
             key_store::reset_peer_trust()?;
             state.trusted_peer = None;
+            state.pairing = None;
+            state.peer_ready = SwitchReadiness::Unavailable;
+            state.last_peer_heartbeat = None;
+            state.network_error = None;
             state.secure = None;
             state.peer_connected = false;
             state.peer_key_matches = true;
@@ -787,28 +795,33 @@ fn apply_initial_login_preference(state: &mut AgentState) {
     }
 }
 
+fn candidates(state: &AgentState) -> impl Iterator<Item = &PeerAdvertisement> {
+    eligible_candidates(
+        state.instance_id,
+        state.platform,
+        state.trusted_peer.as_ref().map(|trust| trust.instance_id),
+        state.peers.values().map(|peer| &peer.advertisement),
+    )
+}
+
 fn choose_peer(state: &mut AgentState) {
-    let candidates: Vec<_> = state
-        .peers
-        .values()
-        .map(|peer| peer.advertisement.clone())
-        .collect();
-    match select_unambiguous_candidate(state.instance_id, state.platform, &candidates) {
+    let selected = select_unambiguous_candidate(candidates(state)).cloned();
+    match selected {
         Ok(peer) => {
             if state.peer.as_ref().map(|old| old.instance_id) != Some(peer.instance_id) {
                 state.secure = None;
                 state.peer_connected = false;
-                state.peer_ready = false;
+                state.peer_ready = SwitchReadiness::Unavailable;
                 state.peer_position = None;
                 reset_handoff(state);
             }
-            state.peer = Some(peer.clone());
+            state.peer = Some(peer);
         }
         Err(CandidateError::NotFound | CandidateError::Ambiguous) => {
             state.peer = None;
             state.secure = None;
             state.peer_connected = false;
-            state.peer_ready = false;
+            state.peer_ready = SwitchReadiness::Unavailable;
             state.peer_position = None;
             reset_handoff(state);
         }
@@ -831,7 +844,7 @@ fn maintain_connection(listener: &TcpListener, state: &mut AgentState) {
             state.network_error = Some(error.to_string());
             state.secure = None;
             state.peer_connected = false;
-            state.peer_ready = false;
+            state.peer_ready = SwitchReadiness::Unavailable;
             reset_handoff(state);
         }
     }
@@ -1139,7 +1152,9 @@ fn perform_switch_to_peer(state: &mut AgentState) -> Result<core::SwitchOutcome>
 }
 
 fn validate_destination_handoff(state: &AgentState, direction: HandoffDirection) -> Result<()> {
-    if !local_ready(state) || !peer_ready_recent(state) {
+    if local_ready(state) != SwitchReadiness::ManualAndEdge
+        || peer_readiness(state) != SwitchReadiness::ManualAndEdge
+    {
         return Err(crate::error::AppError::Protocol(
             "destination is not ready for a pointer handoff".into(),
         ));
@@ -1160,11 +1175,15 @@ fn validate_destination_handoff(state: &AgentState, direction: HandoffDirection)
     Ok(())
 }
 
-fn peer_ready_recent(state: &AgentState) -> bool {
-    state.peer_ready
-        && state
-            .last_peer_heartbeat
-            .is_some_and(|heartbeat| heartbeat.elapsed() <= PEER_HEALTH_TIMEOUT)
+fn peer_readiness(state: &AgentState) -> SwitchReadiness {
+    if state
+        .last_peer_heartbeat
+        .is_some_and(|heartbeat| heartbeat.elapsed() <= PEER_HEALTH_TIMEOUT)
+    {
+        state.peer_ready
+    } else {
+        SwitchReadiness::Unavailable
+    }
 }
 
 fn reset_handoff(state: &mut AgentState) {
@@ -1219,26 +1238,15 @@ fn guarded_switch(target: &str) -> Result<core::SwitchOutcome> {
     core::switch(handle.as_mut(), selected, target)
 }
 
-fn local_ready(state: &AgentState) -> bool {
-    active_screen(state).is_some()
-        && state.input.is_some()
-        && !state.settings.edge_paused
-        && !state.uncertain
+fn local_ready(state: &AgentState) -> SwitchReadiness {
+    SwitchReadiness::new(
+        active_screen(state).is_some() && state.input.is_some() && !state.uncertain,
+        state.settings.edge_paused,
+    )
 }
 
 fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
-    let compatible_peer_count = {
-        state
-            .peers
-            .values()
-            .filter(|peer| {
-                peer.advertisement.instance_id != state.instance_id
-                    && peer.advertisement.protocol_version == AGENT_PROTOCOL_VERSION
-                    && state.platform.is_opposite(peer.advertisement.platform)
-                    && peer.advertisement.profile_id == DUALUP_PROFILE_ID
-            })
-            .count()
-    };
+    let compatible_peer_count = candidates(state).count();
     let monitor = state.display.as_ref().and_then(|display| {
         let identity = display.normalized_monitor_identity().ok()?;
         let suffix = identity
@@ -1281,7 +1289,7 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         connected: state.peer_connected,
     });
     let status_detail = status_detail(state, attention);
-    let can_switch = attention.is_none() && peer_ready_recent(state);
+    let can_switch = attention.is_none() && peer_readiness(state).allows_manual();
     *lock_snapshot(snapshot) = AgentSnapshot {
         local: ComputerSummary {
             name: computer_name(state.platform),
@@ -1297,6 +1305,7 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         display_choices: state.screens.clone(),
         display_id: active_screen(state).map(|(id, _)| id.clone()),
         modifier: state.settings.handoff_modifier,
+        has_peer_trust: state.trusted_peer.is_some(),
         pairing_pin: state
             .pairing
             .as_ref()

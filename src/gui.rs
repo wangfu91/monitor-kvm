@@ -532,11 +532,15 @@ impl AppView {
 
     fn pairing(&mut self, snapshot: &AgentSnapshot, cx: &mut Context<Self>) -> gpui::Div {
         let mut controls = div().flex().flex_col().gap_4().items_start();
-        if snapshot.peer.as_ref().is_some_and(|p| p.connected) {
-            return controls.child(format!(
-                "Connected to {}",
-                snapshot.peer.as_ref().unwrap().name
-            ));
+        if snapshot.has_peer_trust {
+            if let Some(peer) = snapshot.peer.as_ref().filter(|peer| peer.connected) {
+                controls = controls.child(format!("Connected to {}", peer.name));
+            }
+            return controls
+                .child("To pair again, forget the saved pairing on each computer that has one, then generate a new PIN on the Mac.")
+                .child(option_button("Forget paired computer", false).on_click(
+                    cx.listener(|this, _, _, cx| this.command(AgentCommand::ResetPeerTrust, cx)),
+                ));
         }
         if snapshot.local.platform == PlatformKind::Macos {
             controls = controls.child(option_button("Generate pairing PIN", false).on_click(

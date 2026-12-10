@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::PlatformKind;
 
-pub const AGENT_PROTOCOL_VERSION: u32 = 2;
+pub const AGENT_PROTOCOL_VERSION: u32 = 3;
 pub const DUALUP_PROFILE_ID: &str = "lg-dualup-28mq780";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,24 +28,27 @@ pub enum CandidateError {
     Ambiguous,
 }
 
-pub fn select_unambiguous_candidate(
+pub fn eligible_candidates<'a>(
     local_instance: Uuid,
     local_platform: PlatformKind,
-    candidates: &[PeerAdvertisement],
-) -> Result<&PeerAdvertisement, CandidateError> {
-    let matches: Vec<_> = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.instance_id != local_instance
-                && candidate.protocol_version == AGENT_PROTOCOL_VERSION
-                && local_platform.is_opposite(candidate.platform)
-                && candidate.profile_id == DUALUP_PROFILE_ID
-        })
-        .collect();
+    trusted_instance: Option<Uuid>,
+    candidates: impl Iterator<Item = &'a PeerAdvertisement>,
+) -> impl Iterator<Item = &'a PeerAdvertisement> {
+    candidates.filter(move |candidate| {
+        candidate.instance_id != local_instance
+            && trusted_instance.is_none_or(|id| candidate.instance_id == id)
+            && candidate.protocol_version == AGENT_PROTOCOL_VERSION
+            && local_platform.is_opposite(candidate.platform)
+            && candidate.profile_id == DUALUP_PROFILE_ID
+    })
+}
 
-    match matches.as_slice() {
-        [] => Err(CandidateError::NotFound),
-        [candidate] => Ok(candidate),
+pub fn select_unambiguous_candidate<'a>(
+    mut matches: impl Iterator<Item = &'a PeerAdvertisement>,
+) -> Result<&'a PeerAdvertisement, CandidateError> {
+    match (matches.next(), matches.next()) {
+        (None, _) => Err(CandidateError::NotFound),
+        (Some(candidate), None) => Ok(candidate),
         _ => Err(CandidateError::Ambiguous),
     }
 }
@@ -67,26 +70,53 @@ mod tests {
     #[test]
     fn chooses_exactly_one_opposite_platform() {
         let local = Uuid::new_v4();
-        let candidates = vec![
+        let candidates = [
             candidate(PlatformKind::Macos),
             candidate(PlatformKind::Windows),
         ];
 
-        let selected =
-            select_unambiguous_candidate(local, PlatformKind::Windows, &candidates).unwrap();
+        let selected = select_unambiguous_candidate(eligible_candidates(
+            local,
+            PlatformKind::Windows,
+            None,
+            candidates.iter(),
+        ))
+        .unwrap();
         assert_eq!(selected.platform, PlatformKind::Macos);
     }
 
     #[test]
     fn blocks_ambiguous_matching_peers() {
-        let candidates = vec![
+        let candidates = [
             candidate(PlatformKind::Macos),
             candidate(PlatformKind::Macos),
         ];
         assert_eq!(
-            select_unambiguous_candidate(Uuid::new_v4(), PlatformKind::Windows, &candidates,)
-                .unwrap_err(),
+            select_unambiguous_candidate(eligible_candidates(
+                Uuid::new_v4(),
+                PlatformKind::Windows,
+                None,
+                candidates.iter()
+            ))
+            .unwrap_err(),
             CandidateError::Ambiguous
         );
+    }
+    #[test]
+    fn trusted_peer_is_selected_without_falling_back_to_a_stranger() {
+        let peers = [
+            candidate(PlatformKind::Windows),
+            candidate(PlatformKind::Windows),
+        ];
+        let select = |trusted| {
+            select_unambiguous_candidate(eligible_candidates(
+                Uuid::nil(),
+                PlatformKind::Macos,
+                Some(trusted),
+                peers.iter(),
+            ))
+        };
+        assert_eq!(select(peers[1].instance_id), Ok(&peers[1]));
+        assert_eq!(select(Uuid::new_v4()), Err(CandidateError::NotFound));
     }
 }

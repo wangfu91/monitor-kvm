@@ -447,12 +447,12 @@ mod tests {
             bounds: LogicalBounds { x: 0.0, ..DISPLAY },
         };
         assert_eq!(
-            selected_bounds(Side::Left, &[], &[remote.clone()]),
+            selected_bounds(Side::Left, &[], std::slice::from_ref(&remote)),
             Some(remote.bounds)
         );
         assert_eq!(selected_bounds(Side::Left, &[], &[]), None);
         assert_eq!(
-            selected_bounds(Side::Left, &[], &[physical.clone()]),
+            selected_bounds(Side::Left, &[], std::slice::from_ref(&physical)),
             Some(physical.bounds)
         );
         assert_eq!(selected_bounds(Side::Left, &[remote.id], &[physical]), None);

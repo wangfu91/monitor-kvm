@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, FontWeight, Global, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, div, point, prelude::*,
-    px, rgb, size, transparent_black,
+    App, Bounds, ClipboardItem, Context, FontWeight, Global, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions, div, point, prelude::*, px, rgb, size,
+    transparent_black,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -30,6 +30,8 @@ const WARNING: u32 = 0x9a5b00;
 struct RuntimeGlobal {
     runtime: AgentRuntime,
     tray: Option<TrayShell>,
+    opening_main: bool,
+    opening_preview: bool,
 }
 
 impl Global for RuntimeGlobal {}
@@ -784,7 +786,11 @@ fn open_main_window(cx: &mut App) {
     }
 
     let bounds = Bounds::centered(None, size(px(760.0), px(800.0)), cx);
-    if let Err(error) = cx.open_window(
+    if cx.global::<RuntimeGlobal>().opening_main {
+        return;
+    }
+    cx.global_mut::<RuntimeGlobal>().opening_main = true;
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(680.0), px(620.0))),
@@ -792,11 +798,18 @@ fn open_main_window(cx: &mut App) {
             ..Default::default()
         },
         |_, cx| cx.new(AppView::new),
-    ) {
-        eprintln!("could not open monitor-kvm window: {error}");
-        return;
-    }
-    cx.activate(true);
+    );
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        cx.update(|cx| {
+            cx.global_mut::<RuntimeGlobal>().opening_main = false;
+            match result {
+                Ok(_) => cx.activate(true),
+                Err(error) => eprintln!("could not open monitor-kvm window: {error}"),
+            }
+        });
+    })
+    .detach();
 }
 
 fn sync_preview_window(cx: &mut App, snapshot: &AgentSnapshot) {
@@ -825,7 +838,11 @@ fn sync_preview_window(cx: &mut App, snapshot: &AgentSnapshot) {
         origin: point(px(display.x as f32), px(display.y as f32)),
         size: size(px(display.width as f32), px(display.height as f32)),
     };
-    match cx.open_window(
+    if cx.global::<RuntimeGlobal>().opening_preview {
+        return;
+    }
+    cx.global_mut::<RuntimeGlobal>().opening_preview = true;
+    let opening = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
@@ -838,13 +855,18 @@ fn sync_preview_window(cx: &mut App, snapshot: &AgentSnapshot) {
             app_id: Some("dev.monitor-kvm.preview".into()),
             ..Default::default()
         },
-        |_, cx| cx.new(|_| PreviewView),
-    ) {
-        Ok(handle) => {
-            let _ = handle.update(cx, |_, window, _| make_preview_click_through(window));
+        |window, cx| {
+            make_preview_click_through(window);
+            cx.new(|_| PreviewView)
+        },
+    );
+    cx.spawn(async move |cx| {
+        if let Err(error) = opening.await {
+            eprintln!("could not open handoff preview: {error}");
         }
-        Err(error) => eprintln!("could not open handoff preview: {error}"),
-    }
+        cx.update(|cx| cx.global_mut::<RuntimeGlobal>().opening_preview = false);
+    })
+    .detach();
 }
 
 #[cfg(target_os = "windows")]
@@ -882,6 +904,10 @@ fn make_preview_click_through(window: &mut Window) {
 }
 
 #[cfg(target_os = "macos")]
+#[allow(
+    unexpected_cfgs,
+    reason = "objc 0.2 selector macros check the historical cargo-clippy feature"
+)]
 fn make_preview_click_through(window: &mut Window) {
     use objc::{msg_send, runtime::Object, sel, sel_impl};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -911,9 +937,13 @@ fn start_tray_polling(cx: &mut App) {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
-            let result = cx.update(|cx| {
+            let Some(snapshot) =
+                cx.try_read_global::<RuntimeGlobal, _>(|state, _| state.runtime.snapshot())
+            else {
+                break;
+            };
+            cx.update(|cx| {
                 let events = MenuEvent::receiver().try_iter().collect::<Vec<_>>();
-                let snapshot = cx.global::<RuntimeGlobal>().runtime.snapshot();
                 if let Some(tray) = cx.global_mut::<RuntimeGlobal>().tray.as_mut() {
                     tray.update(&snapshot);
                 }
@@ -953,16 +983,13 @@ fn start_tray_polling(cx: &mut App) {
                     cx.quit();
                 }
             });
-            if result.is_err() {
-                break;
-            }
         }
     })
     .detach();
 }
 
 pub fn run() {
-    Application::new().run(|cx: &mut App| {
+    gpui_platform::application().run(|cx: &mut App| {
         let runtime = match AgentRuntime::start() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -974,7 +1001,12 @@ pub fn run() {
         let tray = TrayShell::new()
             .map_err(|error| eprintln!("could not create monitor-kvm tray icon: {error}"))
             .ok();
-        cx.set_global(RuntimeGlobal { runtime, tray });
+        cx.set_global(RuntimeGlobal {
+            runtime,
+            tray,
+            opening_main: false,
+            opening_preview: false,
+        });
         open_main_window(cx);
         start_tray_polling(cx);
     });

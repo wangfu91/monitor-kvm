@@ -106,7 +106,7 @@ pub fn parse_edid_fields(edid: &[u8]) -> Result<EdidFields, EdidError> {
 }
 
 fn descriptor_text(edid: &[u8], tag: u8) -> Option<String> {
-    for descriptor in edid[54..126].chunks_exact(18) {
+    for descriptor in edid[54..126].as_chunks::<18>().0 {
         if descriptor[..5] == [0, 0, 0, tag, 0] {
             let text = descriptor[5..18]
                 .iter()

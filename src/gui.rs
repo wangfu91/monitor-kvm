@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
+mod layout;
+
 use std::time::Duration;
 
 use gpui::{
@@ -300,68 +302,27 @@ impl AppView {
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(0x29282d));
-        let screens = &snapshot.display_choices;
-        let Some((_, active)) = screens
-            .iter()
-            .find(|(id, _)| Some(id) == snapshot.display_id.as_ref())
-            .or_else(|| screens.first())
-        else {
+        let position = snapshot.local.position.unwrap_or(Left);
+        let Some(layout) = layout::arrange(
+            &snapshot.display_choices,
+            snapshot.display_id.as_deref(),
+            position,
+            width,
+            height,
+        ) else {
             return canvas.child("Waiting for local displays");
         };
-        let position = snapshot.local.position.unwrap_or(Left);
-        let mut peer = *active;
-        let left = screens.iter().map(|(_, b)| b.x).fold(active.x, f64::min);
-        let top = screens.iter().map(|(_, b)| b.y).fold(active.y, f64::min);
-        let right = screens
-            .iter()
-            .map(|(_, b)| b.x + b.width)
-            .fold(active.x + active.width, f64::max);
-        let bottom = screens
-            .iter()
-            .map(|(_, b)| b.y + b.height)
-            .fold(active.y + active.height, f64::max);
-        // Snap to the selected screen; move outward only past displays in the same lane.
-        match position {
-            Left => peer.x += active.width,
-            Right => peer.x -= peer.width,
-            Top => peer.y += active.height,
-            Bottom => peer.y -= peer.height,
-        }
-        for _ in screens {
-            let Some((_, b)) = screens.iter().find(|(_, b)| {
-                peer.x < b.x + b.width
-                    && b.x < peer.x + peer.width
-                    && peer.y < b.y + b.height
-                    && b.y < peer.y + peer.height
-            }) else {
-                break;
-            };
-            match position {
-                Left => peer.x = b.x + b.width,
-                Right => peer.x = b.x - peer.width,
-                Top => peer.y = b.y + b.height,
-                Bottom => peer.y = b.y - peer.height,
-            }
-        }
-        let x0 = left.min(peer.x);
-        let y0 = top.min(peer.y);
-        let span_x = (right.max(peer.x + peer.width) - x0).max(1.);
-        let span_y = (bottom.max(peer.y + peer.height) - y0).max(1.);
-        let width = f64::from(width.max(200.));
-        let scale = ((width - 48.) / span_x).min((f64::from(height) - 40.) / span_y);
         let rect = |b: &crate::agent::identity::LogicalBounds| {
-            let x = (width - span_x * scale) / 2. + (b.x - x0) * scale;
-            let y = (f64::from(height) - span_y * scale) / 2. + (b.y - y0) * scale;
             div()
                 .absolute()
-                .left(px(x as f32))
-                .top(px(y as f32))
-                .w(px((b.width * scale) as f32))
-                .h(px((b.height * scale) as f32))
+                .left(px(b.x as f32))
+                .top(px(b.y as f32))
+                .w(px(b.width as f32))
+                .h(px(b.height as f32))
         };
-        for (index, (id, bounds)) in screens.iter().enumerate() {
+        for (index, (id, bounds)) in layout.screens.into_iter().enumerate() {
             let chosen = snapshot.display_id.as_ref() == Some(id);
-            let mut tile = rect(bounds)
+            let mut tile = rect(&bounds)
                 .rounded_md()
                 .overflow_hidden()
                 .border_1()
@@ -443,7 +404,7 @@ impl AppView {
             .map_or("Other computer", |p| p.name.as_str())
             .to_owned();
         canvas.child(
-            rect(&peer)
+            rect(&layout.peer)
                 .id("drag-peer")
                 .cursor_move()
                 .rounded_md()

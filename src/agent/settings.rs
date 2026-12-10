@@ -116,10 +116,6 @@ impl GuiSettings {
         }
         Ok(())
     }
-
-    pub fn swap_position(&mut self) {
-        self.local_position = self.local_position.map(PicturePosition::opposite);
-    }
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -176,14 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn swapping_position_never_changes_other_settings() {
-        let mut settings = GuiSettings {
-            local_position: Some(PicturePosition::Top),
-            ..GuiSettings::default()
-        };
-        settings.swap_position();
-        assert_eq!(settings.local_position, Some(PicturePosition::Bottom));
-        assert!(settings.edge_enabled);
+    fn opposite_edges_are_reciprocal() {
+        use PicturePosition::{Bottom, Left, Right, Top};
+        for (local, peer) in [(Top, Bottom), (Left, Right)] {
+            assert_eq!(local.opposite(), peer);
+            assert_eq!(peer.opposite(), local);
+        }
     }
 
     #[test]

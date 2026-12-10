@@ -72,7 +72,7 @@ pub struct AgentSnapshot {
     pub monitor: Option<MonitorSummary>,
     pub attention: Option<AttentionReason>,
     pub status_detail: String,
-    pub display_choices: Vec<String>,
+    pub display_choices: Vec<(String, LogicalBounds)>,
     pub display_id: Option<String>,
     pub modifier: HandoffModifier,
     pub pairing_pin: Option<String>,
@@ -192,11 +192,9 @@ impl AgentSnapshot {
 #[derive(Debug)]
 pub enum AgentCommand {
     SetModifier(HandoffModifier),
-    SetDisplay(String),
     GeneratePin,
     EnterPin(String),
-    SetLocalPosition(PicturePosition),
-    SwapPosition,
+    ArrangeDisplay(String, PicturePosition),
     ToggleEdgePause,
     ToggleLaunchAtLogin,
     SwitchToPeer,
@@ -686,11 +684,14 @@ fn apply_modifier(state: &mut AgentState, modifier: HandoffModifier) {
 }
 
 fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool> {
+    if let AgentCommand::ArrangeDisplay(id, _) = &command
+        && !state.screens.iter().any(|(screen, _)| screen == id)
+    {
+        return Ok(false);
+    }
     if matches!(
         command,
-        AgentCommand::SetModifier(_)
-            | AgentCommand::SetLocalPosition(_)
-            | AgentCommand::SwapPosition
+        AgentCommand::SetModifier(_) | AgentCommand::ArrangeDisplay(_, _)
     ) {
         state.settings.layout_revision = (
             state.settings.layout_revision.0.saturating_add(1),
@@ -699,11 +700,6 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         reset_handoff(state);
     }
     match command {
-        AgentCommand::SetDisplay(id) => {
-            state.settings.display_id = Some(id);
-            reset_handoff(state);
-            settings::save(&state.settings, &state.settings_path)?;
-        }
         AgentCommand::SetModifier(modifier) => {
             apply_modifier(state, modifier);
             settings::save(&state.settings, &state.settings_path)?;
@@ -722,7 +718,8 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         }
         AgentCommand::GeneratePin | AgentCommand::EnterPin(_) => {}
 
-        AgentCommand::SetLocalPosition(position) => {
+        AgentCommand::ArrangeDisplay(id, position) => {
+            state.settings.display_id = Some(id);
             state.settings.local_position = Some(position);
             settings::save(&state.settings, &state.settings_path)?;
             if let Err(error) = startup::set_enabled(state.settings.launch_at_login) {
@@ -739,31 +736,6 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
                     computer_name(state.platform),
                     position_name(position)
                 ));
-            }
-        }
-        AgentCommand::SwapPosition => {
-            let completing_setup = state.settings.local_position.is_none();
-            if state.settings.local_position.is_none() {
-                state.settings.local_position = Some(PicturePosition::Top);
-            } else {
-                state.settings.swap_position();
-            }
-            settings::save(&state.settings, &state.settings_path)?;
-            if completing_setup
-                && let Err(error) = startup::set_enabled(state.settings.launch_at_login)
-            {
-                state.last_action = Some(format!("Could not update launch at login: {error}"));
-            }
-            state.handoff = state
-                .settings
-                .local_position
-                .map(|position| HandoffMachine::new(position, GestureConfig::default()));
-            if state
-                .last_action
-                .as_deref()
-                .is_none_or(|action| !action.starts_with("Could not update launch at login"))
-            {
-                state.last_action = Some("Top and bottom pictures swapped".into());
             }
         }
         AgentCommand::ToggleEdgePause => {
@@ -1313,7 +1285,7 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         monitor,
         attention,
         status_detail,
-        display_choices: state.screens.iter().map(|(id, _)| id.clone()).collect(),
+        display_choices: state.screens.clone(),
         display_id: active_screen(state).map(|(id, _)| id.clone()),
         modifier: state.settings.handoff_modifier,
         pairing_pin: state
@@ -1379,11 +1351,24 @@ const fn usb_target(platform: PlatformKind) -> &'static str {
 }
 
 fn computer_name(platform: PlatformKind) -> String {
-    let candidates = match platform {
-        PlatformKind::Macos => ["COMPUTERNAME", "HOSTNAME"],
-        PlatformKind::Windows => ["COMPUTERNAME", "HOSTNAME"],
-    };
-    candidates
+    #[cfg(target_os = "macos")]
+    if platform == PlatformKind::Macos {
+        static NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(name) = NAME.get_or_init(|| {
+            let result = std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", "ComputerName"])
+                .output()
+                .ok()?;
+            if !result.status.success() {
+                return None;
+            }
+            let name = String::from_utf8(result.stdout).ok()?.trim().to_owned();
+            (!name.is_empty()).then_some(name)
+        }) {
+            return name.clone();
+        }
+    }
+    ["COMPUTERNAME", "HOSTNAME"]
         .into_iter()
         .find_map(|name| {
             std::env::var(name)

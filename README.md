@@ -6,10 +6,10 @@ A macOS and Windows GUI for handing a keyboard and mouse between two computers t
 
 1. Connect the Mac to USB-C and the Windows PC to USB-B. Put both computers on the same LAN and launch the app on each.
 2. Generate a pairing PIN on the Mac and enter it on Windows. The apps remember the pairing.
-3. Select the screen on each computer and set their relative positions. Choose a modifier or select **None** to switch by movement alone.
+3. In **Handoff**, drag the other computer onto the edge of the local screen you want to cross. The highlighted edge shows the saved layout. To require a key while crossing, enable **Require modifier** and choose the key.
 4. Move outward across the shared edge. After landing, move into the screen before crossing back.
 
-Closing the settings window keeps switching active. On macOS, click the Dock icon or open MonitorKVM again to return to settings. On Windows, use the tray menu. Choose **Quit monitor-kvm** to stop the agent.
+Closing the settings window keeps switching active. On macOS, click the Dock icon or open MonitorKVM again to return to settings. On Windows, use the tray menu. Choose **Quit MonitorKVM** to stop the agent.
 
 ## Build
 

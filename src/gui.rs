@@ -15,7 +15,7 @@ use tray_icon::{
 
 use crate::agent::{
     PlatformKind,
-    runtime::{AgentCommand, AgentRuntime, AgentSnapshot, ComputerSummary},
+    runtime::{AgentCommand, AgentRuntime, AgentSnapshot},
     settings::{HandoffModifier, PicturePosition},
 };
 
@@ -186,15 +186,23 @@ enum Page {
     General,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Picker {
-    Screen,
-    Edge,
-    Modifier,
+#[derive(Clone)]
+struct DragPeer(String);
+
+impl Render for DragPeer {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .rounded_md()
+            .bg(rgb(0x754842))
+            .px_3()
+            .py_2()
+            .text_color(rgb(INK))
+            .child(self.0.clone())
+    }
 }
 
 struct AppView {
-    picker: Option<Picker>,
+    modifier_picker: bool,
     last_modifier: HandoffModifier,
     screen_names: std::collections::HashMap<String, String>,
     page: Page,
@@ -252,7 +260,7 @@ impl AppView {
         Self {
             digits: String::new(),
             page: Page::Handoff,
-            picker: None,
+            modifier_picker: false,
             last_modifier: HandoffModifier::Control,
             screen_names: screen_names(),
             logo: gpui::Image::from_bytes(
@@ -275,77 +283,206 @@ impl AppView {
         cx.notify();
     }
 
+    fn layout(
+        &self,
+        snapshot: &AgentSnapshot,
+        width: f32,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        use PicturePosition::{Bottom, Left, Right, Top};
+        let mut canvas = div()
+            .relative()
+            .h(px(height))
+            .flex_none()
+            .rounded_lg()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0x29282d));
+        let screens = &snapshot.display_choices;
+        let Some((_, active)) = screens
+            .iter()
+            .find(|(id, _)| Some(id) == snapshot.display_id.as_ref())
+            .or_else(|| screens.first())
+        else {
+            return canvas.child("Waiting for local displays");
+        };
+        let position = snapshot.local.position.unwrap_or(Left);
+        let mut peer = *active;
+        let left = screens.iter().map(|(_, b)| b.x).fold(active.x, f64::min);
+        let top = screens.iter().map(|(_, b)| b.y).fold(active.y, f64::min);
+        let right = screens
+            .iter()
+            .map(|(_, b)| b.x + b.width)
+            .fold(active.x + active.width, f64::max);
+        let bottom = screens
+            .iter()
+            .map(|(_, b)| b.y + b.height)
+            .fold(active.y + active.height, f64::max);
+        // Snap to the selected screen; move outward only past displays in the same lane.
+        match position {
+            Left => peer.x += active.width,
+            Right => peer.x -= peer.width,
+            Top => peer.y += active.height,
+            Bottom => peer.y -= peer.height,
+        }
+        for _ in screens {
+            let Some((_, b)) = screens.iter().find(|(_, b)| {
+                peer.x < b.x + b.width
+                    && b.x < peer.x + peer.width
+                    && peer.y < b.y + b.height
+                    && b.y < peer.y + peer.height
+            }) else {
+                break;
+            };
+            match position {
+                Left => peer.x = b.x + b.width,
+                Right => peer.x = b.x - peer.width,
+                Top => peer.y = b.y + b.height,
+                Bottom => peer.y = b.y - peer.height,
+            }
+        }
+        let x0 = left.min(peer.x);
+        let y0 = top.min(peer.y);
+        let span_x = (right.max(peer.x + peer.width) - x0).max(1.);
+        let span_y = (bottom.max(peer.y + peer.height) - y0).max(1.);
+        let width = f64::from(width.max(200.));
+        let scale = ((width - 48.) / span_x).min((f64::from(height) - 40.) / span_y);
+        let rect = |b: &crate::agent::identity::LogicalBounds| {
+            let x = (width - span_x * scale) / 2. + (b.x - x0) * scale;
+            let y = (f64::from(height) - span_y * scale) / 2. + (b.y - y0) * scale;
+            div()
+                .absolute()
+                .left(px(x as f32))
+                .top(px(y as f32))
+                .w(px((b.width * scale) as f32))
+                .h(px((b.height * scale) as f32))
+        };
+        for (index, (id, bounds)) in screens.iter().enumerate() {
+            let chosen = snapshot.display_id.as_ref() == Some(id);
+            let mut tile = rect(bounds)
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .bg(rgb(SURFACE))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .child(
+                            div()
+                                .max_w_full()
+                                .px_1()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.screen_label(id)),
+                        )
+                        .when(chosen, |d| {
+                            d.child(
+                                div()
+                                    .max_w_full()
+                                    .px_1()
+                                    .truncate()
+                                    .text_color(rgb(MUTED))
+                                    .child(snapshot.local.name.clone()),
+                            )
+                        }),
+                );
+            for (n, side) in [Left, Right, Top, Bottom].into_iter().enumerate() {
+                let id = id.clone();
+                let edge = div()
+                    .id(("snap", index * 4 + n))
+                    .absolute()
+                    .when(side == Left, |d| {
+                        d.left_0().top_0().h_full().w(gpui::relative(0.25))
+                    })
+                    .when(side == Right, |d| {
+                        d.right_0().top_0().h_full().w(gpui::relative(0.25))
+                    })
+                    .when(side == Top, |d| {
+                        d.top_0()
+                            .left(gpui::relative(0.25))
+                            .w(gpui::relative(0.5))
+                            .h(gpui::relative(0.5))
+                    })
+                    .when(side == Bottom, |d| {
+                        d.bottom_0()
+                            .left(gpui::relative(0.25))
+                            .w(gpui::relative(0.5))
+                            .h(gpui::relative(0.5))
+                    })
+                    .drag_over::<DragPeer>(|d, _, _, _| d.bg(gpui::rgba(0xff887899)))
+                    .on_drop(cx.listener(move |this, _: &DragPeer, _, cx| {
+                        this.command(
+                            AgentCommand::ArrangeDisplay(id.clone(), side.opposite()),
+                            cx,
+                        )
+                    }));
+                tile = tile.child(edge);
+            }
+            if chosen {
+                let seam = div().absolute().bg(rgb(ACCENT));
+                tile = tile.child(match position.opposite() {
+                    Left => seam.left_0().top_0().h_full().w(px(2.)),
+                    Right => seam.right_0().top_0().h_full().w(px(2.)),
+                    Top => seam.top_0().left_0().w_full().h(px(2.)),
+                    Bottom => seam.bottom_0().left_0().w_full().h(px(2.)),
+                });
+            }
+            canvas = canvas.child(tile);
+        }
+        let name = snapshot
+            .peer
+            .as_ref()
+            .map_or("Other computer", |p| p.name.as_str())
+            .to_owned();
+        canvas.child(
+            rect(&peer)
+                .id("drag-peer")
+                .cursor_move()
+                .rounded_md()
+                .overflow_hidden()
+                .border_1()
+                .border_color(rgb(0x79646b))
+                .child(
+                    gpui::img(self.wallpaper.clone())
+                        .absolute()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Fill),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .child(div().max_w_full().px_1().truncate().child(name.clone())),
+                )
+                .on_drag(DragPeer(name), |peer, _, _, cx| cx.new(|_| peer.clone())),
+        )
+    }
+
     fn setup_controls(&mut self, snapshot: &AgentSnapshot, cx: &mut Context<Self>) -> gpui::Div {
-        let edges = [
-            ("Left", PicturePosition::Right),
-            ("Right", PicturePosition::Left),
-            ("Top", PicturePosition::Bottom),
-            ("Bottom", PicturePosition::Top),
-        ];
         let modifiers = [
             ("Ctrl", HandoffModifier::Control),
             ("Alt / Option", HandoffModifier::AltOption),
             ("Shift", HandoffModifier::Shift),
         ];
-        let edge = edges
-            .iter()
-            .find(|(_, p)| Some(*p) == snapshot.local.position)
-            .map_or("Select", |(name, _)| name);
-        let selected = snapshot.display_id.as_deref().unwrap_or("Select");
         let snapshot_modifier = snapshot.modifier;
         let enabled = snapshot.modifier != HandoffModifier::None;
         let modifier = modifiers
             .iter()
             .find(|(_, m)| *m == snapshot.modifier)
             .map_or("Ctrl", |(name, _)| name);
-        let mut controls = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child("Local screen")
-                .child(self.picker_button(Picker::Screen, self.screen_label(selected), cx))
-                .child("Shared edge")
-                .child(self.picker_button(Picker::Edge, edge.to_string(), cx)),
-        );
-        let mut choices = div().flex().flex_wrap().gap_2();
-        match self.picker {
-            Some(Picker::Screen) => {
-                for (i, id) in snapshot.display_choices.iter().enumerate() {
-                    let id = id.clone();
-                    choices = choices.child(
-                        div()
-                            .id(("screen", i))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .bg(rgb(SURFACE))
-                            .cursor_pointer()
-                            .child(self.screen_label(&id))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.picker = None;
-                                this.command(AgentCommand::SetDisplay(id.clone()), cx);
-                            })),
-                    );
-                }
-            }
-            Some(Picker::Edge) => {
-                for (label, position) in edges {
-                    choices = choices.child(
-                        option_button(label, Some(position) == snapshot.local.position).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.picker = None;
-                                this.command(AgentCommand::SetLocalPosition(position), cx);
-                            }),
-                        ),
-                    );
-                }
-            }
-            _ => {}
-        }
-        if matches!(self.picker, Some(Picker::Screen | Picker::Edge)) {
-            controls = controls.child(choices);
-        }
+        let mut controls = div().flex().flex_col().gap_2();
         controls = controls.child(
             div()
                 .flex()
@@ -366,7 +503,7 @@ impl AppView {
                         .when(enabled, |d| d.justify_end())
                         .child(div().size(px(14.)).rounded_full().bg(rgb(INK)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.picker = None;
+                            this.modifier_picker = false;
                             let value = if enabled {
                                 this.last_modifier = snapshot_modifier;
                                 HandoffModifier::None
@@ -377,15 +514,15 @@ impl AppView {
                         })),
                 )
                 .when(enabled, |d| {
-                    d.child(self.picker_button(Picker::Modifier, modifier.to_string(), cx))
+                    d.child(self.modifier_button(modifier.to_string(), cx))
                 }),
         );
-        if enabled && self.picker == Some(Picker::Modifier) {
+        if enabled && self.modifier_picker {
             let mut choices = div().flex().gap_2();
             for (label, value) in modifiers {
                 choices = choices.child(option_button(label, value == snapshot.modifier).on_click(
                     cx.listener(move |this, _, _, cx| {
-                        this.picker = None;
+                        this.modifier_picker = false;
                         this.last_modifier = value;
                         this.command(AgentCommand::SetModifier(value), cx);
                     }),
@@ -397,23 +534,27 @@ impl AppView {
     }
 
     fn screen_label(&self, id: &str) -> String {
-        self.screen_names
-            .get(id)
-            .map_or_else(|| id.to_owned(), |name| format!("{name} · {id}"))
+        self.screen_names.get(id).map_or_else(
+            || id.to_owned(),
+            |name| {
+                if self
+                    .screen_names
+                    .values()
+                    .filter(|other| *other == name)
+                    .count()
+                    > 1
+                {
+                    format!("{name} · {id}")
+                } else {
+                    name.clone()
+                }
+            },
+        )
     }
 
-    fn picker_button(
-        &self,
-        picker: Picker,
-        label: String,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn modifier_button(&self, label: String, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
-            .id(match picker {
-                Picker::Screen => "screens",
-                Picker::Edge => "edges",
-                Picker::Modifier => "modifiers",
-            })
+            .id("modifiers")
             .rounded_md()
             .border_1()
             .border_color(rgb(BORDER))
@@ -423,11 +564,7 @@ impl AppView {
             .cursor_pointer()
             .child(format!("{label}   ⌄"))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.picker = if this.picker == Some(picker) {
-                    None
-                } else {
-                    Some(picker)
-                };
+                this.modifier_picker = !this.modifier_picker;
                 cx.notify();
             }))
     }
@@ -526,7 +663,7 @@ impl Render for AppView {
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = page;
-                        this.picker = None;
+                        this.modifier_picker = false;
                         cx.notify();
                     })),
             );
@@ -549,43 +686,16 @@ impl Render for AppView {
         ));
         match self.page {
             Page::Handoff => {
-                let (first, second) = arranged_computers(&snapshot);
-                let vertical = matches!(
-                    snapshot.local.position,
-                    Some(PicturePosition::Top | PicturePosition::Bottom)
-                );
-                let seam = div()
-                    .flex_none()
-                    .bg(rgb(ACCENT))
-                    .when(vertical, |d| d.h(px(3.)).w_full())
-                    .when(!vertical, |d| d.w(px(3.)).h_full());
                 body = body
-                    .child(
-                        div()
-                            .relative()
-                            .h(px(if vertical { 200. } else { 160. }))
-                            .flex_none()
-                            .rounded_lg()
-                            .overflow_hidden()
-                            .border_1()
-                            .border_color(rgb(0x73656c))
-                            .child(
-                                gpui::img(self.wallpaper.clone())
-                                    .absolute()
-                                    .size_full()
-                                    .object_fit(gpui::ObjectFit::Fill),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .size_full()
-                                    .flex()
-                                    .when(vertical, |d| d.flex_col())
-                                    .child(computer_card(first.as_ref()))
-                                    .child(seam)
-                                    .child(computer_card(second.as_ref())),
-                            ),
-                    )
+                    .child(self.layout(
+                        &snapshot,
+                        f32::from(_window.viewport_size().width) - 194.,
+                        (f32::from(_window.viewport_size().height) - 290.).clamp(250., 440.),
+                        cx,
+                    ))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(
+                        "Drag the other computer onto a local screen’s edge to connect them.",
+                    ))
                     .child(self.setup_controls(&snapshot, cx))
                     .child(
                         div()
@@ -792,49 +902,6 @@ fn option_button(label: &'static str, selected: bool) -> gpui::Stateful<gpui::Di
         .child(label)
 }
 
-fn arranged_computers(
-    snapshot: &AgentSnapshot,
-) -> (Option<ComputerSummary>, Option<ComputerSummary>) {
-    let mut top = None;
-    let mut bottom = None;
-    for computer in [Some(snapshot.local.clone()), snapshot.peer.clone()]
-        .into_iter()
-        .flatten()
-    {
-        match computer.position {
-            Some(PicturePosition::Top | PicturePosition::Left) => top = Some(computer),
-            Some(PicturePosition::Bottom | PicturePosition::Right) => bottom = Some(computer),
-            None if top.is_none() => top = Some(computer),
-            None => bottom = Some(computer),
-        }
-    }
-    (top, bottom)
-}
-
-fn computer_card(computer: Option<&ComputerSummary>) -> gpui::Div {
-    let name = computer
-        .map_or("Other computer", |c| c.name.as_str())
-        .to_owned();
-    div()
-        .flex_1()
-        .min_w_0()
-        .p_4()
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(name),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(0xd6cbd0))
-                .child(computer.map_or("Waiting for connection", |c| c.platform.display_name())),
-        )
-}
-
 fn open_main_window(cx: &mut App) {
     if let Some(window) = cx
         .windows()
@@ -846,7 +913,7 @@ fn open_main_window(cx: &mut App) {
         return;
     }
 
-    let bounds = Bounds::centered(None, size(px(790.0), px(530.0)), cx);
+    let bounds = Bounds::centered(None, size(px(830.0), px(620.0)), cx);
     if cx.global::<RuntimeGlobal>().opening_main {
         return;
     }
@@ -1060,6 +1127,29 @@ fn poll_tray(cx: &mut App, snapshot: &AgentSnapshot) {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[allow(unexpected_cfgs)]
+fn set_dock_icon() {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+    // Install the artwork on the running NSApplication as well as in the bundle.
+    unsafe {
+        let bundle: *mut Object = msg_send![class!(NSBundle), mainBundle];
+        let resource: *mut Object =
+            msg_send![class!(NSString), stringWithUTF8String:c"MonitorKVM.icns".as_ptr()];
+        let path: *mut Object = msg_send![bundle, pathForImageResource:resource];
+        if path.is_null() {
+            return;
+        }
+        let image: *mut Object = msg_send![class!(NSImage), alloc];
+        let image: *mut Object = msg_send![image, initWithContentsOfFile:path];
+        if !image.is_null() {
+            let app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let _: () = msg_send![app, setApplicationIconImage:image];
+            let _: () = msg_send![image, release];
+        }
+    }
+}
+
 pub fn run() {
     let application = gpui_platform::application();
     #[cfg(target_os = "macos")]
@@ -1069,6 +1159,8 @@ pub fn run() {
         }
     });
     application.run(|cx: &mut App| {
+        #[cfg(target_os = "macos")]
+        set_dock_icon();
         cx.set_quit_mode(gpui::QuitMode::Explicit);
         let runtime = match AgentRuntime::start() {
             Ok(runtime) => runtime,

@@ -1046,7 +1046,13 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                 machine.mark_switching();
             }
             eprintln!("Peer confirmed cursor placement");
-            let (changed, uncertain, error) = perform_switch_to_peer(state);
+            let result = perform_switch_to_peer(state);
+            let changed = result.as_ref().is_ok_and(|outcome| outcome.changed);
+            let uncertain = matches!(
+                result,
+                Err(crate::error::AppError::SwitchIndeterminate { .. })
+            );
+            let error = result.err().map(|err| err.to_string());
             eprintln!("USB handoff changed={changed}, uncertain={uncertain}, error={error:?}");
             state.outbox.push_back(AgentMessage::SwitchResult {
                 handoff_id,
@@ -1101,9 +1107,11 @@ fn switch_to_peer(state: &mut AgentState) {
     let _ = perform_switch_to_peer(state);
 }
 
-fn perform_switch_to_peer(state: &mut AgentState) -> (bool, bool, Option<String>) {
+fn perform_switch_to_peer(state: &mut AgentState) -> Result<core::SwitchOutcome> {
     let Some(peer) = state.peer.clone() else {
-        return (false, false, Some("paired computer disappeared".into()));
+        return Err(crate::error::AppError::Protocol(
+            "paired computer disappeared".into(),
+        ));
     };
     match guarded_switch(usb_target(peer.platform)) {
         Ok(outcome) => {
@@ -1114,14 +1122,13 @@ fn perform_switch_to_peer(state: &mut AgentState) -> (bool, bool, Option<String>
                 format!("{} already owns the KVM", peer.computer_name)
             });
             state.uncertain = false;
-            (outcome.changed, false, None)
+            Ok(outcome)
         }
         Err(error) => {
-            let message = error.to_string();
-            state.uncertain = message.contains("indeterminate");
-            state.last_action = Some(message.clone());
+            state.uncertain = matches!(error, crate::error::AppError::SwitchIndeterminate { .. });
+            state.last_action = Some(error.to_string());
             state.kvm_available = false;
-            (false, state.uncertain, Some(message))
+            Err(error)
         }
     }
 }

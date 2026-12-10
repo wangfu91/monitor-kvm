@@ -18,11 +18,23 @@ pub enum AppError {
     Transport(String),
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("{phase}: {source}; Set outcome is indeterminate and will not be retried")]
+    SwitchIndeterminate {
+        phase: &'static str,
+        source: Box<AppError>,
+    },
     #[error("unknown monitor KVM state: {0}")]
     UnknownState(String),
 }
 
 impl AppError {
+    pub fn indeterminate_set(phase: &'static str, source: Self) -> Self {
+        Self::SwitchIndeterminate {
+            phase,
+            source: Box::new(source),
+        }
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             Self::ConfigInvalid(_) => "config_invalid",
@@ -32,6 +44,7 @@ impl AppError {
             Self::PermissionDenied(_) => "permission_denied",
             Self::Transport(_) => "transport_error",
             Self::Protocol(_) => "protocol_error",
+            Self::SwitchIndeterminate { source, .. } => source.code(),
             Self::UnknownState(_) => "unknown_state",
         }
     }

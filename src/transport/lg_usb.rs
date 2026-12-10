@@ -67,19 +67,11 @@ fn send(device: &HidDevice, report: &[u8]) -> Result<()> {
         .map_err(|error| map_hid_error("write LG HID report", error))?;
     if written < report.len() || (cfg!(target_os = "macos") && written != report.len()) {
         return Err(AppError::Transport(format!(
-            "short LG HID write: wrote {written} of {} bytes; outcome is indeterminate and will not be retried",
+            "short LG HID write: wrote {written} of {} bytes",
             report.len()
         )));
     }
     Ok(())
-}
-
-fn indeterminate_set_error(phase: &str, error: AppError) -> AppError {
-    let message = format!("{phase}: {error}; Set outcome is indeterminate and will not be retried");
-    match error {
-        AppError::PermissionDenied(_) => AppError::PermissionDenied(message),
-        _ => AppError::Transport(message),
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -126,12 +118,15 @@ impl KvmDevice for LgUsbDevice {
     fn write_vcp_once(&mut self, code: u8, value: u16) -> Result<WriteReceipt> {
         let frames = set_vcp_frames(code, value)?;
         send(&self.device, &frames.submit)
-            .map_err(|error| indeterminate_set_error("send LG Set submit report", error))?;
+            .map_err(|error| AppError::indeterminate_set("send LG Set submit report", error))?;
         #[cfg(target_os = "macos")]
         if let Err(error) = send(&self.device, &frames.request_reply)
             && !is_expected_set_disconnect(&error)
         {
-            return Err(indeterminate_set_error("send LG Set reply request", error));
+            return Err(AppError::indeterminate_set(
+                "send LG Set reply request",
+                error,
+            ));
         }
         Ok(WriteReceipt {
             disconnect_expected: true,

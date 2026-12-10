@@ -15,7 +15,6 @@ use crate::{
 
 use super::{
     PlatformKind,
-    identity::MonitorFingerprint,
     key_store::PeerTrust,
     pairing::{AGENT_PROTOCOL_VERSION, DUALUP_PROFILE_ID},
     settings::PicturePosition,
@@ -82,29 +81,19 @@ pub struct PeerHello {
     pub instance_id: Uuid,
     pub platform: PlatformKind,
     pub profile_id: String,
-    pub monitor_fingerprint: MonitorFingerprint,
 }
 
 impl PeerHello {
-    pub fn new(
-        instance_id: Uuid,
-        platform: PlatformKind,
-        monitor_fingerprint: MonitorFingerprint,
-    ) -> Self {
+    pub fn new(instance_id: Uuid, platform: PlatformKind) -> Self {
         Self {
             protocol_version: AGENT_PROTOCOL_VERSION,
             instance_id,
             platform,
             profile_id: DUALUP_PROFILE_ID.into(),
-            monitor_fingerprint,
         }
     }
 
-    pub fn validate_for(
-        &self,
-        local_platform: PlatformKind,
-        expected_fingerprint: &MonitorFingerprint,
-    ) -> Result<()> {
+    pub fn validate_for(&self, local_platform: PlatformKind) -> Result<()> {
         if self.protocol_version != AGENT_PROTOCOL_VERSION {
             return Err(AppError::Protocol(format!(
                 "peer protocol version {} is incompatible with {}",
@@ -122,11 +111,6 @@ impl PeerHello {
                 self.profile_id
             )));
         }
-        if &self.monitor_fingerprint != expected_fingerprint {
-            return Err(AppError::Protocol(
-                "peer does not report the same monitor fingerprint".into(),
-            ));
-        }
         Ok(())
     }
 }
@@ -136,11 +120,15 @@ impl PeerHello {
 pub enum HandoffDirection {
     TopToBottom,
     BottomToTop,
+    LeftToRight,
+    RightToLeft,
 }
 
 impl HandoffDirection {
     pub const fn from_source(position: PicturePosition) -> Self {
         match position {
+            PicturePosition::Left => Self::LeftToRight,
+            PicturePosition::Right => Self::RightToLeft,
             PicturePosition::Top => Self::TopToBottom,
             PicturePosition::Bottom => Self::BottomToTop,
         }
@@ -153,6 +141,8 @@ pub enum AgentMessage {
     Heartbeat {
         ready: bool,
         position: Option<PicturePosition>,
+        revision: (u64, u8),
+        modifier: super::settings::HandoffModifier,
         sequence: u64,
     },
     Preview {
@@ -210,6 +200,7 @@ pub struct SecureTransport<S> {
     channel: Channel<S>,
     remote_hello: PeerHello,
     remote_public_key: [u8; 32],
+    transcript: Vec<u8>,
 }
 
 impl<S> SecureTransport<S> {
@@ -223,6 +214,41 @@ impl<S> SecureTransport<S> {
 }
 
 impl<S: Read + Write> SecureTransport<S> {
+    /// Authenticate this specific Noise session before allowing either side to pin a key.
+    pub fn confirm_pin(&mut self, pin: &str, windows: bool) -> Result<()> {
+        use spake2::{Ed25519Group, Identity, Password, Spake2};
+        let password = Password::new(pin.as_bytes());
+        let windows_id = Identity::new(b"monitor-kvm/windows/v2");
+        let mac_id = Identity::new(&self.transcript);
+        let (exchange, share) = if windows {
+            Spake2::<Ed25519Group>::start_a(&password, &windows_id, &mac_id)
+        } else {
+            Spake2::<Ed25519Group>::start_b(&password, &windows_id, &mac_id)
+        };
+        self.channel.send(&share)?;
+        let remote: Vec<u8> = self.channel.receive()?;
+        let secret = exchange
+            .finish(&remote)
+            .map_err(|_| AppError::Protocol("Invalid PIN exchange".into()))?;
+        let proof = |role: bool| -> [u8; 32] {
+            Sha256::new()
+                .chain_update(b"monitor-kvm/pin-confirm/v2")
+                .chain_update(&secret)
+                .chain_update(&self.transcript)
+                .chain_update([role as u8])
+                .finalize()
+                .into()
+        };
+        self.channel.send(&proof(windows))?;
+        let remote: [u8; 32] = self.channel.receive()?;
+        if proof(!windows) != remote {
+            return Err(AppError::Protocol(
+                "PIN did not match. Request a new PIN.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn send(&mut self, message: &AgentMessage) -> Result<()> {
         self.channel.send(message)
     }
@@ -310,10 +336,12 @@ fn finish_handshake<S>(
         .ok_or_else(|| AppError::Protocol("Noise handshake omitted the remote static key".into()))?
         .try_into()
         .map_err(|_| AppError::Protocol("Noise remote static key has invalid length".into()))?;
+    let transcript = handshake.get_handshake_hash().to_vec();
     let noise = handshake
         .into_transport_mode()
         .map_err(|error| AppError::Protocol(format!("finish Noise handshake: {error}")))?;
     Ok(SecureTransport {
+        transcript,
         channel: Channel::new(stream, noise),
         remote_hello,
         remote_public_key,
@@ -325,46 +353,18 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     use super::*;
-    use crate::agent::identity::{DisplayIdentity, LogicalBounds, PixelSize};
-
-    fn fingerprint() -> MonitorFingerprint {
-        DisplayIdentity {
-            display_id: "test".into(),
-            manufacturer: "GSM".into(),
-            product_code: 0x5bf5,
-            model_name: None,
-            text_serial: Some("shared".into()),
-            numeric_serial: None,
-            logical_bounds: LogicalBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-            },
-            native_size: PixelSize {
-                width: 2560,
-                height: 1440,
-            },
-            online: true,
-            active: true,
-            built_in: false,
-        }
-        .normalized_monitor_identity()
-        .unwrap()
-        .fingerprint
-    }
-
     #[test]
     fn noise_xx_authenticates_both_peers_and_encrypts_messages() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let responder_key = StaticKeypair::generate().unwrap();
         let expected_responder_public = *responder_key.public_bytes();
-        let responder_hello = PeerHello::new(Uuid::new_v4(), PlatformKind::Macos, fingerprint());
+        let responder_hello = PeerHello::new(Uuid::new_v4(), PlatformKind::Macos);
 
         let worker = std::thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let mut secure = respond(stream, &responder_key, &responder_hello).unwrap();
+            secure.confirm_pin("000123", false).unwrap();
             let message = secure.receive().unwrap();
             assert!(matches!(message, AgentMessage::Preview { .. }));
             secure
@@ -377,13 +377,14 @@ mod tests {
 
         let initiator_key = StaticKeypair::generate().unwrap();
         let expected_initiator_public = *initiator_key.public_bytes();
-        let initiator_hello = PeerHello::new(Uuid::new_v4(), PlatformKind::Windows, fingerprint());
+        let initiator_hello = PeerHello::new(Uuid::new_v4(), PlatformKind::Windows);
         let mut secure = initiate(
             TcpStream::connect(address).unwrap(),
             &initiator_key,
             &initiator_hello,
         )
         .unwrap();
+        secure.confirm_pin("000123", true).unwrap();
         assert_eq!(*secure.remote_public_key(), expected_responder_public);
         secure
             .send(&AgentMessage::Preview {
@@ -397,6 +398,32 @@ mod tests {
             AgentMessage::Prepared { .. }
         ));
         assert_eq!(worker.join().unwrap(), expected_initiator_public);
+    }
+
+    #[test]
+    fn mismatched_pins_fail_on_both_ends() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let key = StaticKeypair::generate().unwrap();
+            respond(
+                listener.accept().unwrap().0,
+                &key,
+                &PeerHello::new(key.instance_id(), PlatformKind::Macos),
+            )
+            .unwrap()
+            .confirm_pin("000111", false)
+            .is_err()
+        });
+        let key = StaticKeypair::generate().unwrap();
+        let mut session = initiate(
+            TcpStream::connect(addr).unwrap(),
+            &key,
+            &PeerHello::new(key.instance_id(), PlatformKind::Windows),
+        )
+        .unwrap();
+        assert!(session.confirm_pin("000112", true).is_err());
+        assert!(worker.join().unwrap());
     }
 
     #[test]

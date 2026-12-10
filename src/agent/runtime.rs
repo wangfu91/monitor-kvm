@@ -13,11 +13,11 @@ use std::{
 
 use uuid::Uuid;
 
-use crate::{config, core, error::Result, profile, transport};
+use crate::{core, error::Result, profile};
 
 use super::{
     PlatformKind,
-    discovery::{DiscoveryEvent, DiscoveryService},
+    discovery::{self, DiscoveryEvent, DiscoveryService},
     handoff::{GestureConfig, HandoffAction, HandoffMachine, PointerSample},
     identity::{DisplayIdentity, LogicalBounds},
     key_store::{self, PeerTrust},
@@ -32,7 +32,7 @@ use super::{
     platform,
     platform_input::{InputEvent, InputService, PointerMotion, place_cursor},
     readiness::{AttentionReason, ReadinessInputs, attention_reason},
-    settings::{self, GuiSettings, PicturePosition},
+    settings::{self, GuiSettings, HandoffModifier, PicturePosition},
     startup,
 };
 
@@ -72,6 +72,10 @@ pub struct AgentSnapshot {
     pub monitor: Option<MonitorSummary>,
     pub attention: Option<AttentionReason>,
     pub status_detail: String,
+    pub display_choices: Vec<String>,
+    pub display_id: Option<String>,
+    pub modifier: HandoffModifier,
+    pub pairing_pin: Option<String>,
     pub edge_paused: bool,
     pub launch_at_login: bool,
     pub input_available: bool,
@@ -99,6 +103,10 @@ impl AgentSnapshot {
             monitor: None,
             attention: Some(AttentionReason::Searching),
             status_detail: "Starting the background agent…".into(),
+            display_choices: vec![],
+            display_id: None,
+            modifier: HandoffModifier::Control,
+            pairing_pin: None,
             edge_paused: false,
             launch_at_login: true,
             input_available: false,
@@ -183,6 +191,10 @@ impl AgentSnapshot {
 
 #[derive(Debug)]
 pub enum AgentCommand {
+    SetModifier(HandoffModifier),
+    SetDisplay(String),
+    GeneratePin,
+    EnterPin(String),
     SetLocalPosition(PicturePosition),
     SwapPosition,
     ToggleEdgePause,
@@ -247,10 +259,16 @@ struct DiscoveredPeer {
 }
 
 struct AgentState {
+    screens: Vec<(String, LogicalBounds)>,
+    refreshed: Instant,
+    received_at_edge: bool,
+    last_edge_trace: Option<Instant>,
+    pairing: Option<(String, Instant)>,
     platform: PlatformKind,
     settings: GuiSettings,
     settings_path: std::path::PathBuf,
     keypair: StaticKeypair,
+    trusted_peer: Option<PeerTrust>,
     instance_id: Uuid,
     display: Option<DisplayIdentity>,
     input: Option<InputService>,
@@ -259,7 +277,6 @@ struct AgentState {
     kvm_target: Option<String>,
     uncertain: bool,
     permission_error: Option<String>,
-    monitor_error: Option<String>,
     network_error: Option<String>,
     peers: HashMap<String, DiscoveredPeer>,
     peer: Option<PeerAdvertisement>,
@@ -310,12 +327,9 @@ fn run_agent_inner(
         None
     };
     let keypair = key_store::load_or_create()?;
+    let trusted_peer = key_store::load_peer_trust()?;
     let instance_id = keypair.instance_id();
-    let display_result = platform::select_dualup();
-    let (display, monitor_error) = match display_result {
-        Ok(display) => (Some(display), None),
-        Err(error) => (None, Some(error.to_string())),
-    };
+    let display = platform::select_dualup().ok();
     let (kvm_available, kvm_target, kvm_error) = probe_kvm();
     let (input, permission_error, shortcut_available) =
         match InputService::start(settings.handoff_modifier, settings.shortcut.clone()) {
@@ -336,35 +350,31 @@ fn run_agent_inner(
         })?
         .port();
 
-    let normalized = display
-        .as_ref()
-        .and_then(|display| display.normalized_monitor_identity().ok());
-    let discovery = normalized.as_ref().map(|identity| {
-        DiscoveryService::start(PeerAdvertisement {
-            protocol_version: AGENT_PROTOCOL_VERSION,
-            instance_id,
-            computer_name: computer_name(platform_kind),
-            platform: platform_kind,
-            profile_id: DUALUP_PROFILE_ID.into(),
-            monitor_fingerprint: identity.fingerprint.clone(),
-            product_code: identity.product_code,
-            port,
-        })
-    });
+    let discovery = DiscoveryService::start(discovery::local_advertisement(
+        instance_id,
+        computer_name(platform_kind),
+        platform_kind,
+        port,
+    ));
     let (discovery_service, discovery_rx, network_error) = match discovery {
-        Some(Ok((service, events))) => (Some(service), Some(events), None),
-        Some(Err(error)) => (None, None, Some(error.to_string())),
-        None => (None, None, None),
+        Ok((service, events)) => (Some(service), Some(events), None),
+        Err(error) => (None, None, Some(error.to_string())),
     };
     let handoff = settings
         .local_position
         .map(|position| HandoffMachine::new(position, GestureConfig::default()));
 
     let mut state = AgentState {
+        screens: vec![],
+        refreshed: Instant::now() - Duration::from_secs(2),
+        received_at_edge: false,
+        last_edge_trace: None,
+        pairing: None,
         platform: platform_kind,
         settings,
         settings_path,
         keypair,
+        trusted_peer,
         instance_id,
         display,
         input,
@@ -373,7 +383,6 @@ fn run_agent_inner(
         kvm_target,
         uncertain: false,
         permission_error,
-        monitor_error,
         network_error,
         peers: HashMap::new(),
         peer: None,
@@ -401,6 +410,21 @@ fn run_agent_inner(
     loop {
         if let Some(events) = &discovery_rx {
             drain_discovery(events, &mut state);
+        }
+        if state.refreshed.elapsed() >= Duration::from_secs(1) {
+            state.refreshed = Instant::now();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            {
+                state.screens = super::displays::displays()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.id, d.bounds))
+                    .collect();
+            }
+            let (available, target, _) = probe_kvm();
+            state.kvm_available =
+                available && target.as_deref() == Some(usb_target(state.platform));
+            state.kvm_target = target;
         }
         drain_input(&mut state);
         let mut shutdown = false;
@@ -479,29 +503,65 @@ fn drain_input(state: &mut AgentState) {
 }
 
 fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
-    let Some(display) = state.display.as_ref() else {
-        return;
-    };
     let Some(position) = state.settings.local_position else {
         return;
     };
-    let bounds = display.logical_bounds;
-    let pointer_x = f64::from(motion.x);
-    let pointer_y = f64::from(motion.y);
-    let inside_display = pointer_x >= bounds.x
-        && pointer_x <= bounds.x + bounds.width
-        && pointer_y >= bounds.y
-        && pointer_y <= bounds.y + bounds.height;
-    let corner_safe = pointer_x >= bounds.x + GestureConfig::default().corner_guard
-        && pointer_x <= bounds.x + bounds.width - GestureConfig::default().corner_guard;
-    let (distance_from_shared_edge, outward_delta) = match position {
-        PicturePosition::Top => (
-            (bounds.y + bounds.height - pointer_y).max(0.0),
-            f64::from(motion.delta_y),
-        ),
-        PicturePosition::Bottom => ((pointer_y - bounds.y).max(0.0), -f64::from(motion.delta_y)),
+    let Some(bounds) = active_screen(state).map(|(_, bounds)| *bounds) else {
+        return;
     };
+    let (x, y) = (
+        f64::from(motion.x) - bounds.x,
+        f64::from(motion.y) - bounds.y,
+    );
+    let inside_display = x >= 0.0 && x <= bounds.width && y >= 0.0 && y <= bounds.height;
+    let (distance_from_shared_edge, outward_delta, along, span) = match position {
+        PicturePosition::Left => (
+            bounds.width - x,
+            f64::from(motion.delta_x),
+            y,
+            bounds.height,
+        ),
+        PicturePosition::Right => (x, -f64::from(motion.delta_x), y, bounds.height),
+        PicturePosition::Top => (
+            bounds.height - y,
+            f64::from(motion.delta_y),
+            x,
+            bounds.width,
+        ),
+        PicturePosition::Bottom => (y, -f64::from(motion.delta_y), x, bounds.width),
+    };
+    if distance_from_shared_edge.abs() <= 3.0
+        && outward_delta > 0.0
+        && state
+            .last_edge_trace
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
+        && std::env::var_os("MONITOR_KVM_TRACE_EDGE").is_some()
+    {
+        state.last_edge_trace = Some(Instant::now());
+        eprintln!(
+            "Edge sample distance={distance_from_shared_edge} age_ms={} inside={inside_display} modifier={} receive_guard={} usb={} connected={} peer_ready={} local_ready={} paused={}",
+            motion.observed_at.elapsed().as_millis(),
+            motion.modifier_pressed,
+            state.received_at_edge,
+            state.kvm_available,
+            state.peer_connected,
+            peer_ready_recent(state),
+            local_ready(state),
+            state.settings.edge_paused
+        );
+    }
+    if motion.observed_at.elapsed() > Duration::from_millis(300) {
+        return;
+    }
+    if state.received_at_edge {
+        if inside_display && distance_from_shared_edge > 16.0 {
+            state.received_at_edge = false;
+        }
+        return;
+    }
+    let corner_safe = along >= 1.0 && along < span - 1.0;
     let ready = inside_display
+        && state.kvm_available
         && corner_safe
         && state.settings.edge_enabled
         && !state.settings.edge_paused
@@ -509,7 +569,7 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
         && peer_ready_recent(state)
         && local_ready(state);
     let sample = PointerSample {
-        normalized_x: bounds.normalized_x(pointer_x),
+        normalized_x: along / (span - 1.0).max(1.0),
         distance_from_shared_edge,
         outward_delta,
         modifier_down: motion.modifier_pressed,
@@ -550,8 +610,10 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
             state.preview_active = false;
         }
         HandoffAction::CommitRequested { normalized_x } => {
+            eprintln!("Edge handoff requested: {direction:?}");
             state.local_preview_x = Some(normalized_x);
-            if let Some(handoff_id) = state.outgoing_handoff_id {
+            let handoff_id = *state.outgoing_handoff_id.get_or_insert_with(Uuid::new_v4);
+            {
                 state.outbox.retain(|message| {
                     !matches!(message, AgentMessage::Preview { handoff_id: queued, .. } if *queued == handoff_id)
                 });
@@ -560,8 +622,6 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
                     normalized_x,
                     direction,
                 });
-            } else {
-                reset_handoff(state);
             }
         }
     }
@@ -589,8 +649,79 @@ fn queue_preview(
     });
 }
 
+fn active_screen(state: &AgentState) -> Option<&(String, LogicalBounds)> {
+    if let Some(id) = &state.settings.display_id {
+        return state.screens.iter().find(|(name, _)| name == id);
+    }
+    let position = state.settings.local_position?;
+    let coordinate = |b: LogicalBounds| match position {
+        PicturePosition::Left => b.x + b.width,
+        PicturePosition::Right => -b.x,
+        PicturePosition::Top => b.y + b.height,
+        PicturePosition::Bottom => -b.y,
+    };
+    state
+        .screens
+        .iter()
+        .max_by(|a, b| coordinate(a.1).total_cmp(&coordinate(b.1)))
+}
+
+fn apply_modifier(state: &mut AgentState, modifier: HandoffModifier) {
+    if state.settings.handoff_modifier == modifier {
+        return;
+    }
+    state.settings.handoff_modifier = modifier;
+    drop(state.input.take());
+    match InputService::start(modifier, state.settings.shortcut.clone()) {
+        Ok(input) => {
+            state.input = Some(input);
+            state.permission_error = None;
+            state.shortcut_available = true;
+        }
+        Err(error) => {
+            state.permission_error = Some(error.to_string());
+            state.shortcut_available = false;
+        }
+    }
+}
+
 fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool> {
+    if matches!(
+        command,
+        AgentCommand::SetModifier(_)
+            | AgentCommand::SetLocalPosition(_)
+            | AgentCommand::SwapPosition
+    ) {
+        state.settings.layout_revision = (
+            state.settings.layout_revision.0.saturating_add(1),
+            u8::from(state.platform == PlatformKind::Windows),
+        );
+        reset_handoff(state);
+    }
     match command {
+        AgentCommand::SetDisplay(id) => {
+            state.settings.display_id = Some(id);
+            reset_handoff(state);
+            settings::save(&state.settings, &state.settings_path)?;
+        }
+        AgentCommand::SetModifier(modifier) => {
+            apply_modifier(state, modifier);
+            settings::save(&state.settings, &state.settings_path)?;
+        }
+
+        AgentCommand::GeneratePin if state.platform == PlatformKind::Macos => {
+            let number = Uuid::new_v4().as_u128() as u32 % 1_000_000;
+            state.pairing = Some((format!("{number:06}"), Instant::now()));
+        }
+        AgentCommand::EnterPin(pin)
+            if state.platform == PlatformKind::Windows
+                && pin.len() == 6
+                && pin.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            state.pairing = Some((pin, Instant::now()));
+        }
+        AgentCommand::GeneratePin | AgentCommand::EnterPin(_) => {}
+
         AgentCommand::SetLocalPosition(position) => {
             state.settings.local_position = Some(position);
             settings::save(&state.settings, &state.settings_path)?;
@@ -671,6 +802,7 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
         }
         AgentCommand::ResetPeerTrust => {
             key_store::reset_peer_trust()?;
+            state.trusted_peer = None;
             state.secure = None;
             state.peer_connected = false;
             state.peer_key_matches = true;
@@ -683,25 +815,12 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
 }
 
 fn choose_peer(state: &mut AgentState) {
-    let Some(identity) = state
-        .display
-        .as_ref()
-        .and_then(|display| display.normalized_monitor_identity().ok())
-    else {
-        state.peer = None;
-        return;
-    };
     let candidates: Vec<_> = state
         .peers
         .values()
         .map(|peer| peer.advertisement.clone())
         .collect();
-    match select_unambiguous_candidate(
-        state.instance_id,
-        state.platform,
-        &identity.fingerprint,
-        &candidates,
-    ) {
+    match select_unambiguous_candidate(state.instance_id, state.platform, &candidates) {
         Ok(peer) => {
             if state.peer.as_ref().map(|old| old.instance_id) != Some(peer.instance_id) {
                 state.secure = None;
@@ -749,7 +868,17 @@ fn establish_connection(listener: &TcpListener, state: &mut AgentState) -> Resul
     let Some(peer) = state.peer.clone() else {
         return Ok(());
     };
-    let local_is_initiator = state.instance_id.as_bytes() < peer.instance_id.as_bytes();
+    if state
+        .pairing
+        .as_ref()
+        .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(120))
+    {
+        state.pairing = None;
+    }
+    if state.trusted_peer.is_none() && state.pairing.is_none() {
+        return Ok(());
+    }
+    let local_is_initiator = state.platform == PlatformKind::Windows;
     let stream = if local_is_initiator {
         let discovered = state
             .peers
@@ -770,6 +899,9 @@ fn establish_connection(listener: &TcpListener, state: &mut AgentState) -> Resul
             }
         }
     };
+    stream.set_nonblocking(false).map_err(|error| {
+        crate::error::AppError::Transport(format!("configure peer socket: {error}"))
+    })?;
     stream
         .set_read_timeout(Some(CONNECTION_TIMEOUT))
         .map_err(|error| {
@@ -781,37 +913,36 @@ fn establish_connection(listener: &TcpListener, state: &mut AgentState) -> Resul
             crate::error::AppError::Transport(format!("configure peer write timeout: {error}"))
         })?;
 
-    let identity = state
-        .display
-        .as_ref()
-        .and_then(|display| display.normalized_monitor_identity().ok())
-        .ok_or_else(|| {
-            crate::error::AppError::Protocol("local monitor identity became unavailable".into())
-        })?;
-    let hello = PeerHello::new(
-        state.instance_id,
-        state.platform,
-        identity.fingerprint.clone(),
-    );
-    let secure = if local_is_initiator {
+    let hello = PeerHello::new(state.instance_id, state.platform);
+    let mut secure = if local_is_initiator {
         initiate(stream, &state.keypair, &hello)?
     } else {
         respond(stream, &state.keypair, &hello)?
     };
-    secure
-        .remote_hello()
-        .validate_for(state.platform, &identity.fingerprint)?;
+    secure.remote_hello().validate_for(state.platform)?;
     if secure.remote_hello().instance_id != peer.instance_id {
         return Err(crate::error::AppError::Protocol(
             "authenticated peer did not match the selected discovery record".into(),
         ));
     }
-    let saved = key_store::load_peer_trust()?;
-    match verify_peer_trust(peer.instance_id, secure.remote_public_key(), saved.as_ref()) {
-        Ok(TrustDecision::FirstContact) => key_store::save_peer_trust(&PeerTrust {
-            instance_id: peer.instance_id,
-            public_key: public_key_string(secure.remote_public_key()),
-        })?,
+    match verify_peer_trust(
+        peer.instance_id,
+        secure.remote_public_key(),
+        state.trusted_peer.as_ref(),
+    ) {
+        Ok(TrustDecision::FirstContact) => {
+            let (pin, _) = state
+                .pairing
+                .take()
+                .ok_or_else(|| crate::error::AppError::Protocol("Pairing PIN required".into()))?;
+            secure.confirm_pin(&pin, local_is_initiator)?;
+            let trust = PeerTrust {
+                instance_id: peer.instance_id,
+                public_key: public_key_string(secure.remote_public_key()),
+            };
+            key_store::save_peer_trust(&trust)?;
+            state.trusted_peer = Some(trust);
+        }
         Ok(TrustDecision::Trusted) => {}
         Err(error) => {
             state.peer_key_matches = false;
@@ -846,6 +977,8 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
     let outgoing = state.outbox.pop_front().unwrap_or(AgentMessage::Heartbeat {
         ready: local_ready(state),
         position: state.settings.local_position,
+        revision: state.settings.layout_revision,
+        modifier: state.settings.handoff_modifier,
         sequence: state.sequence,
     });
     let secure = state
@@ -860,16 +993,24 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
 fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<()> {
     match message {
         AgentMessage::Heartbeat {
-            ready, position, ..
+            ready,
+            position,
+            revision,
+            modifier,
+            ..
         } => {
             state.peer_ready = ready;
             state.last_peer_heartbeat = Some(Instant::now());
             state.peer_position = position;
-            if let Some(peer_position) = position
-                && (state.settings.local_position.is_none()
-                    || state.settings.local_position == Some(peer_position))
+            if revision > state.settings.layout_revision
+                || (revision == (0, 0)
+                    && state.settings.local_position.is_none()
+                    && position.is_some())
             {
-                state.settings.local_position = Some(peer_position.opposite());
+                reset_handoff(state);
+                state.settings.layout_revision = revision;
+                state.settings.local_position = position.map(PicturePosition::opposite);
+                apply_modifier(state, modifier);
                 settings::save(&state.settings, &state.settings_path)?;
                 state.handoff = state
                     .settings
@@ -904,7 +1045,7 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             direction,
         } => {
             validate_destination_handoff(state, direction)?;
-            let display = state.display.as_ref().ok_or_else(|| {
+            let display = active_screen(state).map(|(_, b)| *b).ok_or_else(|| {
                 crate::error::AppError::Protocol(
                     "destination display became unavailable during handoff".into(),
                 )
@@ -914,7 +1055,8 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                     "destination picture position is not configured".into(),
                 )
             })?;
-            place_cursor(display.logical_bounds, position, normalized_x, 8.0)?;
+            place_cursor(display, position, normalized_x, 8.0)?;
+            state.received_at_edge = true;
             state.remote_preview_id = Some(handoff_id);
             state.remote_preview_x = Some(normalized_x);
             state.preview_active = true;
@@ -931,7 +1073,9 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             if let Some(machine) = state.handoff.as_mut() {
                 machine.mark_switching();
             }
+            eprintln!("Peer confirmed cursor placement");
             let (changed, uncertain, error) = perform_switch_to_peer(state);
+            eprintln!("USB handoff changed={changed}, uncertain={uncertain}, error={error:?}");
             state.outbox.push_back(AgentMessage::SwitchResult {
                 handoff_id,
                 changed,
@@ -1017,8 +1161,7 @@ fn validate_destination_handoff(state: &AgentState, direction: HandoffDirection)
         ));
     }
     let expected = match state.settings.local_position {
-        Some(PicturePosition::Top) => HandoffDirection::BottomToTop,
-        Some(PicturePosition::Bottom) => HandoffDirection::TopToBottom,
+        Some(position) => HandoffDirection::from_source(position.opposite()),
         None => {
             return Err(crate::error::AppError::Protocol(
                 "destination picture position is not configured".into(),
@@ -1066,39 +1209,41 @@ fn probe_kvm() -> (bool, Option<String>, Option<String>) {
 fn read_kvm() -> Result<String> {
     let profiles = profile::built_in_profiles()?;
     let selected = profile::select(&profiles, None)?;
-    let (config, _) = config::load(None)?;
-    let platform = transport::platform_transport()?;
-    let (_, mut handle) = platform.open(selected, &config.device)?;
+    let mut handle = open_control(selected)?;
     Ok(core::read_state(handle.as_mut(), selected)?.target)
+}
+
+fn open_control(profile: &profile::MonitorProfile) -> Result<Box<dyn core::KvmDevice>> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use crate::transport::{PlatformTransport, lg_usb::LgUsbTransport};
+        Ok(LgUsbTransport.open(profile, &Default::default())?.1)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = profile;
+        Err(crate::error::AppError::Transport(
+            "Unsupported GUI platform".into(),
+        ))
+    }
 }
 
 fn guarded_switch(target: &str) -> Result<core::SwitchOutcome> {
     let profiles = profile::built_in_profiles()?;
     let selected = profile::select(&profiles, None)?;
-    let (config, _) = config::load(None)?;
-    let platform = transport::platform_transport()?;
-    let (_, mut handle) = platform.open(selected, &config.device)?;
+    let mut handle = open_control(selected)?;
     core::switch(handle.as_mut(), selected, target)
 }
 
 fn local_ready(state: &AgentState) -> bool {
-    state.display.is_some()
-        && state
-            .display
-            .as_ref()
-            .is_some_and(DisplayIdentity::corroborates_vertical_pbp)
+    active_screen(state).is_some()
         && state.input.is_some()
-        && state.kvm_available
-        && state.settings.local_position.is_some()
+        && !state.settings.edge_paused
         && !state.uncertain
 }
 
 fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
-    let normalized = state
-        .display
-        .as_ref()
-        .and_then(|display| display.normalized_monitor_identity().ok());
-    let compatible_peer_count = normalized.as_ref().map_or(0, |identity| {
+    let compatible_peer_count = {
         state
             .peers
             .values()
@@ -1107,10 +1252,9 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
                     && peer.advertisement.protocol_version == AGENT_PROTOCOL_VERSION
                     && state.platform.is_opposite(peer.advertisement.platform)
                     && peer.advertisement.profile_id == DUALUP_PROFILE_ID
-                    && peer.advertisement.monitor_fingerprint == identity.fingerprint
             })
             .count()
-    });
+    };
     let monitor = state.display.as_ref().and_then(|display| {
         let identity = display.normalized_monitor_identity().ok()?;
         let suffix = identity
@@ -1132,15 +1276,11 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
             fingerprint_suffix: suffix,
         })
     });
-    let pbp = state
-        .display
-        .as_ref()
-        .is_some_and(DisplayIdentity::corroborates_vertical_pbp);
     let inputs = ReadinessInputs {
         permission_granted: state.input.is_some(),
-        monitor_identified: state.display.is_some(),
-        serial_available: normalized.is_some(),
-        pbp_corroborated: pbp,
+        monitor_identified: !state.screens.is_empty(),
+        serial_available: true,
+        pbp_corroborated: true,
         peer_count: compatible_peer_count,
         peer_connected: state.peer_connected,
         monitor_matches: state.peer.is_some(),
@@ -1173,6 +1313,14 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         monitor,
         attention,
         status_detail,
+        display_choices: state.screens.iter().map(|(id, _)| id.clone()).collect(),
+        display_id: active_screen(state).map(|(id, _)| id.clone()),
+        modifier: state.settings.handoff_modifier,
+        pairing_pin: state
+            .pairing
+            .as_ref()
+            .filter(|_| state.platform == PlatformKind::Macos)
+            .map(|(pin, _)| pin.clone()),
         edge_paused: state.settings.edge_paused,
         launch_at_login: state.settings.launch_at_login,
         input_available: state.input.as_ref().is_some_and(InputService::is_running),
@@ -1194,7 +1342,7 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
                 Some(PreviewOverlay {
                     normalized_x,
                     position: state.settings.local_position?,
-                    display_bounds: state.display.as_ref()?.logical_bounds,
+                    display_bounds: active_screen(state)?.1,
                     destination,
                 })
             }),
@@ -1206,9 +1354,7 @@ fn status_detail(state: &AgentState, attention: Option<AttentionReason>) -> Stri
     if let Some(error) = &state.permission_error {
         return error.clone();
     }
-    if let Some(error) = &state.monitor_error {
-        return error.clone();
-    }
+
     if matches!(attention, Some(AttentionReason::Searching)) {
         return "Both agents will connect automatically when they find the same DualUp on this private LAN."
             .into();
@@ -1222,7 +1368,7 @@ fn status_detail(state: &AgentState, attention: Option<AttentionReason>) -> Stri
     if state.settings.edge_paused {
         return "The shortcut and explicit switch remain available.".into();
     }
-    "Hold Ctrl, push through the shared edge, then release Ctrl to hand off.".into()
+    "Move through the shared edge to hand off.".into()
 }
 
 const fn usb_target(platform: PlatformKind) -> &'static str {
@@ -1249,6 +1395,8 @@ fn computer_name(platform: PlatformKind) -> String {
 
 const fn position_name(position: PicturePosition) -> &'static str {
     match position {
+        PicturePosition::Left => "left",
+        PicturePosition::Right => "right",
         PicturePosition::Top => "top",
         PicturePosition::Bottom => "bottom",
     }

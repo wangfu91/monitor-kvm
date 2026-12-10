@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-use super::{PlatformKind, identity::MonitorFingerprint};
+use super::PlatformKind;
 
-pub const AGENT_PROTOCOL_VERSION: u32 = 1;
+pub const AGENT_PROTOCOL_VERSION: u32 = 2;
 pub const DUALUP_PROFILE_ID: &str = "lg-dualup-28mq780";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,8 +17,6 @@ pub struct PeerAdvertisement {
     pub computer_name: String,
     pub platform: PlatformKind,
     pub profile_id: String,
-    pub monitor_fingerprint: MonitorFingerprint,
-    pub product_code: u16,
     pub port: u16,
 }
 
@@ -30,12 +28,11 @@ pub enum CandidateError {
     Ambiguous,
 }
 
-pub fn select_unambiguous_candidate<'a>(
+pub fn select_unambiguous_candidate(
     local_instance: Uuid,
     local_platform: PlatformKind,
-    fingerprint: &MonitorFingerprint,
-    candidates: &'a [PeerAdvertisement],
-) -> Result<&'a PeerAdvertisement, CandidateError> {
+    candidates: &[PeerAdvertisement],
+) -> Result<&PeerAdvertisement, CandidateError> {
     let matches: Vec<_> = candidates
         .iter()
         .filter(|candidate| {
@@ -43,7 +40,6 @@ pub fn select_unambiguous_candidate<'a>(
                 && candidate.protocol_version == AGENT_PROTOCOL_VERSION
                 && local_platform.is_opposite(candidate.platform)
                 && candidate.profile_id == DUALUP_PROFILE_ID
-                && &candidate.monitor_fingerprint == fingerprint
         })
         .collect();
 
@@ -57,78 +53,39 @@ pub fn select_unambiguous_candidate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::identity::{DisplayIdentity, LogicalBounds, PixelSize};
-
-    fn fingerprint(serial: &str) -> MonitorFingerprint {
-        DisplayIdentity {
-            display_id: "test".into(),
-            manufacturer: "GSM".into(),
-            product_code: 0x5bf5,
-            model_name: None,
-            text_serial: Some(serial.into()),
-            numeric_serial: None,
-            logical_bounds: LogicalBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-            },
-            native_size: PixelSize {
-                width: 2560,
-                height: 1440,
-            },
-            online: true,
-            active: true,
-            built_in: false,
-        }
-        .normalized_monitor_identity()
-        .unwrap()
-        .fingerprint
-    }
-
-    fn candidate(platform: PlatformKind, fingerprint: MonitorFingerprint) -> PeerAdvertisement {
+    fn candidate(platform: PlatformKind) -> PeerAdvertisement {
         PeerAdvertisement {
             protocol_version: AGENT_PROTOCOL_VERSION,
             instance_id: Uuid::new_v4(),
             computer_name: "peer".into(),
             platform,
             profile_id: DUALUP_PROFILE_ID.into(),
-            monitor_fingerprint: fingerprint,
-            product_code: 0x5bf6,
             port: 38455,
         }
     }
 
     #[test]
-    fn chooses_exactly_one_opposite_platform_same_monitor() {
+    fn chooses_exactly_one_opposite_platform() {
         let local = Uuid::new_v4();
-        let expected = fingerprint("shared");
         let candidates = vec![
-            candidate(PlatformKind::Macos, expected.clone()),
-            candidate(PlatformKind::Windows, fingerprint("other")),
+            candidate(PlatformKind::Macos),
+            candidate(PlatformKind::Windows),
         ];
 
         let selected =
-            select_unambiguous_candidate(local, PlatformKind::Windows, &expected, &candidates)
-                .unwrap();
+            select_unambiguous_candidate(local, PlatformKind::Windows, &candidates).unwrap();
         assert_eq!(selected.platform, PlatformKind::Macos);
     }
 
     #[test]
     fn blocks_ambiguous_matching_peers() {
-        let expected = fingerprint("shared");
         let candidates = vec![
-            candidate(PlatformKind::Macos, expected.clone()),
-            candidate(PlatformKind::Macos, expected.clone()),
+            candidate(PlatformKind::Macos),
+            candidate(PlatformKind::Macos),
         ];
         assert_eq!(
-            select_unambiguous_candidate(
-                Uuid::new_v4(),
-                PlatformKind::Windows,
-                &expected,
-                &candidates,
-            )
-            .unwrap_err(),
+            select_unambiguous_candidate(Uuid::new_v4(), PlatformKind::Windows, &candidates,)
+                .unwrap_err(),
             CandidateError::Ambiguous
         );
     }

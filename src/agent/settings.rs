@@ -13,11 +13,15 @@ pub const GUI_SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub enum PicturePosition {
     Top,
     Bottom,
+    Left,
+    Right,
 }
 
 impl PicturePosition {
     pub const fn opposite(self) -> Self {
         match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
             Self::Top => Self::Bottom,
             Self::Bottom => Self::Top,
         }
@@ -27,6 +31,7 @@ impl PicturePosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HandoffModifier {
+    None,
     Control,
     AltOption,
     Shift,
@@ -67,6 +72,10 @@ impl Shortcut {
 #[serde(deny_unknown_fields)]
 pub struct GuiSettings {
     pub schema_version: u32,
+    #[serde(default)]
+    pub layout_revision: (u64, u8),
+    #[serde(default)]
+    pub display_id: Option<String>,
     pub local_position: Option<PicturePosition>,
     pub edge_enabled: bool,
     pub edge_paused: bool,
@@ -79,6 +88,8 @@ impl Default for GuiSettings {
     fn default() -> Self {
         Self {
             schema_version: GUI_SETTINGS_SCHEMA_VERSION,
+            display_id: None,
+            layout_revision: (0, 0),
             local_position: None,
             edge_enabled: true,
             edge_paused: false,

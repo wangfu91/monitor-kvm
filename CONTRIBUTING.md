@@ -44,5 +44,4 @@ cargo build --release --all-features
 cargo deny check licenses
 ```
 
-Hardware writes are never part of automated tests. Run `list`, `status`, and
-`doctor` first, and obtain explicit consent before a manual switching test.
+Hardware writes are never part of automated tests. Check the detected hardware, USB upstream and peer status in the GUI, and obtain explicit consent before a manual switching test.

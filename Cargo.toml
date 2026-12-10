@@ -7,7 +7,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [features]
-default = ["linux-ddc", "macos-hid", "windows-ddc"]
+default = ["gui"]
 linux-ddc = ["dep:ddc-hi"]
 macos-hid = ["dep:hidapi"]
 windows-ddc = ["dep:windows-sys"]
@@ -15,6 +15,7 @@ edge = ["dep:snow", "dep:sha2", "dep:hex", "dep:core-graphics", "dep:core-founda
 gui = [
     "edge",
     "dep:base64",
+    "dep:spake2",
     "dep:gpui",
     "dep:gpui_platform",
     "dep:mdns-sd",
@@ -27,7 +28,7 @@ gui = [
 ]
 
 [dependencies]
-clap = { version = "4.6.10", features = ["derive"] }
+spake2 = { version = "0.4", optional = true }
 directories = "6.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -39,7 +40,6 @@ mdns-sd = { version = "0.22.1", default-features = false, optional = true }
 sha2 = { version = "0.11.3", optional = true }
 snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"], optional = true }
 uuid = { version = "1.29.3", features = ["serde", "v4"], optional = true }
-tray-icon = { version = "0.28.0", default-features = false, optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -59,6 +59,7 @@ objc = { version = "0.2.7", optional = true }
 hidapi = { version = "2.6.7", default-features = false, optional = true }
 gpui = { version = "0.3.0", default-features = false, features = ["windows-manifest"], optional = true }
 gpui_platform = { version = "0.3.0", default-features = false, optional = true }
+tray-icon = { version = "0.28.0", default-features = false, optional = true }
 windows-sys = { version = "0.101.0", features = ["Win32_Devices_Display", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"], optional = true }
 
 [[bin]]

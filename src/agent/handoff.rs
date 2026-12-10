@@ -29,7 +29,6 @@ impl Default for GestureConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum HandoffPhase {
     Idle,
-    Tracking,
     Previewing { normalized_x: f64 },
     Preparing { normalized_x: f64 },
     Switching,
@@ -99,27 +98,13 @@ impl HandoffMachine {
 
         match self.phase {
             HandoffPhase::Idle => {
-                if sample.modifier_down && sample.distance_from_shared_edge <= 1.0 {
-                    self.phase = HandoffPhase::Tracking;
-                    self.outward_accumulated = sample.outward_delta.max(0.0);
-                    self.tracking_started_millis = Some(sample.now_millis);
-                }
-                HandoffAction::None
-            }
-            HandoffPhase::Tracking => {
-                if !sample.modifier_down
-                    || sample.distance_from_shared_edge > self.config.cancel_distance
-                    || self.tracking_started_millis.is_some_and(|started| {
-                        sample.now_millis.saturating_sub(started) > self.config.intent_window_millis
-                    })
+                if sample.modifier_down
+                    && sample.outward_delta > 0.0
+                    && (0.0..=2.0).contains(&sample.distance_from_shared_edge)
                 {
-                    return self.cancel();
-                }
-                self.outward_accumulated += sample.outward_delta.max(0.0);
-                if self.outward_accumulated >= self.config.outward_threshold {
                     let normalized_x = sample.normalized_x.clamp(0.0, 1.0);
-                    self.phase = HandoffPhase::Previewing { normalized_x };
-                    HandoffAction::ShowPreview { normalized_x }
+                    self.phase = HandoffPhase::Preparing { normalized_x };
+                    HandoffAction::CommitRequested { normalized_x }
                 } else {
                     HandoffAction::None
                 }
@@ -200,36 +185,14 @@ mod tests {
     }
 
     #[test]
-    fn requires_modifier_and_outward_motion_before_preview() {
-        let mut machine = HandoffMachine::new(PicturePosition::Top, GestureConfig::default());
+    fn crossing_commits_while_modifier_is_held_once() {
+        let mut machine = HandoffMachine::new(PicturePosition::Left, GestureConfig::default());
         assert_eq!(machine.sample(sample(false, 20.0)), HandoffAction::None);
-        assert_eq!(machine.sample(sample(true, 2.0)), HandoffAction::None);
-        assert_eq!(machine.sample(sample(true, 5.0)), HandoffAction::None);
+        assert_eq!(machine.sample(sample(true, 0.0)), HandoffAction::None);
         assert_eq!(
-            machine.sample(sample(true, 2.0)),
-            HandoffAction::ShowPreview { normalized_x: 0.4 }
-        );
-    }
-
-    #[test]
-    fn releasing_modifier_after_preview_requests_commit() {
-        let mut machine = HandoffMachine::new(PicturePosition::Bottom, GestureConfig::default());
-        machine.sample(sample(true, 0.0));
-        machine.sample(sample(true, 8.0));
-        assert_eq!(
-            machine.sample(sample(false, 0.0)),
+            machine.sample(sample(true, 1.0)),
             HandoffAction::CommitRequested { normalized_x: 0.4 }
         );
-    }
-
-    #[test]
-    fn escape_cancels_preview_without_commit() {
-        let mut machine = HandoffMachine::new(PicturePosition::Top, GestureConfig::default());
-        machine.sample(sample(true, 0.0));
-        machine.sample(sample(true, 8.0));
-        let mut escape = sample(true, 0.0);
-        escape.escape_down = true;
-        assert_eq!(machine.sample(escape), HandoffAction::HidePreview);
-        assert_eq!(machine.phase(), HandoffPhase::Idle);
+        assert_eq!(machine.sample(sample(true, 8.0)), HandoffAction::None);
     }
 }

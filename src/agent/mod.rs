@@ -2,6 +2,8 @@
 
 #[cfg(feature = "gui")]
 pub mod discovery;
+#[cfg(all(feature = "gui", any(target_os = "macos", target_os = "windows")))]
+pub(crate) mod displays;
 #[cfg(feature = "gui")]
 pub mod handoff;
 pub mod identity;

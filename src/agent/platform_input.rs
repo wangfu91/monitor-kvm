@@ -39,12 +39,6 @@ impl InputService {
         Ok(Self { inner, events })
     }
 
-    pub fn start_pointer_only() -> Result<Self> {
-        let (inner, events) =
-            platform::PlatformInputService::start(HandoffModifier::Control, None)?;
-        Ok(Self { inner, events })
-    }
-
     pub fn try_recv(&self) -> std::result::Result<InputEvent, std::sync::mpsc::TryRecvError> {
         self.events.try_recv()
     }
@@ -60,31 +54,23 @@ pub fn place_cursor(
     normalized_x: f64,
     inset: f64,
 ) -> Result<()> {
-    let x = display.map_x(normalized_x, 24.0).round() as i32;
-    let y = match destination_position {
-        PicturePosition::Top => display.y + display.height - inset,
-        PicturePosition::Bottom => display.y + inset,
-    }
-    .round() as i32;
-    platform::place_cursor(x, y)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) fn warp_cursor(x: i32, y: i32) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use core_graphics::{display::CGDisplay, geometry::CGPoint};
-        CGDisplay::warp_mouse_cursor_position(CGPoint::new(x.into(), y.into())).map_err(|error| {
-            AppError::Transport(format!("macOS could not position the cursor: {error}"))
-        })
-    }
-    #[cfg(target_os = "windows")]
-    platform::place_cursor(x, y)
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-pub(crate) fn control_pressed() -> bool {
-    platform::control_pressed()
+    let along = normalized_x.clamp(0.0, 1.0);
+    let (x, y) = match destination_position {
+        PicturePosition::Top => (
+            display.map_x(along, 0.0),
+            display.y + display.height - inset,
+        ),
+        PicturePosition::Bottom => (display.map_x(along, 0.0), display.y + inset),
+        PicturePosition::Left => (
+            display.x + display.width - inset,
+            display.y + along * (display.height - 1.0),
+        ),
+        PicturePosition::Right => (
+            display.x + inset,
+            display.y + along * (display.height - 1.0),
+        ),
+    };
+    platform::place_cursor(x.round() as i32, y.round() as i32)
 }
 
 #[cfg(target_os = "windows")]
@@ -409,6 +395,7 @@ mod platform {
 
     fn modifier_down(modifier: HandoffModifier) -> bool {
         match modifier {
+            HandoffModifier::None => true,
             HandoffModifier::Control => key_down(VK_CONTROL),
             HandoffModifier::AltOption => key_down(VK_MENU),
             HandoffModifier::Shift => key_down(VK_SHIFT),
@@ -417,10 +404,6 @@ mod platform {
 
     fn key_down(key: u16) -> bool {
         (unsafe { GetAsyncKeyState(key as i32) } as u16 & KEY_DOWN_MASK) != 0
-    }
-
-    pub(super) fn control_pressed() -> bool {
-        key_down(VK_CONTROL)
     }
 
     fn modifiers(shortcut: &Shortcut) -> u32 {
@@ -703,20 +686,11 @@ mod platform {
 
     fn modifier_flag(modifier: HandoffModifier, flags: CGEventFlags) -> bool {
         match modifier {
+            HandoffModifier::None => true,
             HandoffModifier::Control => flags.contains(CGEventFlags::CGEventFlagControl),
             HandoffModifier::AltOption => flags.contains(CGEventFlags::CGEventFlagAlternate),
             HandoffModifier::Shift => flags.contains(CGEventFlags::CGEventFlagShift),
         }
-    }
-
-    pub(super) fn control_pressed() -> bool {
-        #[link(name = "CoreGraphics", kind = "framework")]
-        unsafe extern "C" {
-            fn CGEventSourceFlagsState(state_id: CGEventSourceStateID) -> u64;
-        }
-
-        let flags = unsafe { CGEventSourceFlagsState(CGEventSourceStateID::HIDSystemState) };
-        flags & CGEventFlags::CGEventFlagControl.bits() != 0
     }
 
     fn shortcut_flags_down(shortcut: &Shortcut, flags: CGEventFlags) -> bool {

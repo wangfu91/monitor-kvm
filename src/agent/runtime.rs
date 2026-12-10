@@ -1262,15 +1262,12 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
     });
     let inputs = ReadinessInputs {
         permission_granted: state.input.is_some(),
-        monitor_identified: !state.screens.is_empty(),
-        serial_available: true,
-        pbp_corroborated: true,
+        has_local_screen: !state.screens.is_empty(),
         peer_count: compatible_peer_count,
         peer_connected: state.peer_connected,
-        monitor_matches: state.peer.is_some(),
         layout_configured: state.settings.local_position.is_some(),
         peer_key_matches: state.peer_key_matches,
-        kvm_available: state.kvm_available,
+        can_control_usb: state.kvm_available,
         switch_outcome_uncertain: state.uncertain,
     };
     let attention = attention_reason(inputs);

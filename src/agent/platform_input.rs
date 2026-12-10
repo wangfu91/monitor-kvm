@@ -51,10 +51,20 @@ impl InputService {
 pub fn place_cursor(
     display: LogicalBounds,
     destination_position: PicturePosition,
-    normalized_x: f64,
+    edge_fraction: f64,
     inset: f64,
 ) -> Result<()> {
-    let along = normalized_x.clamp(0.0, 1.0);
+    let (x, y) = cursor_landing(display, destination_position, edge_fraction, inset);
+    platform::place_cursor(x, y)
+}
+
+fn cursor_landing(
+    display: LogicalBounds,
+    destination_position: PicturePosition,
+    edge_fraction: f64,
+    inset: f64,
+) -> (i32, i32) {
+    let along = edge_fraction.clamp(0.0, 1.0);
     let (x, y) = match destination_position {
         PicturePosition::Top => (
             display.map_x(along, 0.0),
@@ -70,7 +80,7 @@ pub fn place_cursor(
             display.y + along * (display.height - 1.0),
         ),
     };
-    platform::place_cursor(x.round() as i32, y.round() as i32)
+    (x.round() as i32, y.round() as i32)
 }
 
 #[cfg(target_os = "windows")]
@@ -794,5 +804,26 @@ mod platform {
         Err(AppError::ConfigInvalid(
             "GUI cursor placement supports macOS and Windows only".into(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+    #[test]
+    fn preserves_fraction_along_each_destination_edge() {
+        use PicturePosition::*;
+        let display = LogicalBounds {
+            x: -200.,
+            y: 20.,
+            width: 100.,
+            height: 101.,
+        };
+        for (t, x, y) in [(0.01, -199, 21), (0.5, -150, 70), (0.99, -101, 119)] {
+            assert_eq!(cursor_landing(display, Top, t, 8.), (x, 113));
+            assert_eq!(cursor_landing(display, Bottom, t, 8.), (x, 28));
+            assert_eq!(cursor_landing(display, Left, t, 8.), (-108, y));
+            assert_eq!(cursor_landing(display, Right, t, 8.), (-192, y));
+        }
     }
 }

@@ -29,8 +29,8 @@ impl Default for GestureConfig {
 #[serde(rename_all = "kebab-case")]
 pub enum HandoffPhase {
     Idle,
-    Previewing { normalized_x: f64 },
-    Preparing { normalized_x: f64 },
+    Previewing { edge_fraction: f64 },
+    Preparing { edge_fraction: f64 },
     Switching,
     Cooldown { until_millis: u64 },
     Failed,
@@ -39,15 +39,15 @@ pub enum HandoffPhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum HandoffAction {
     None,
-    ShowPreview { normalized_x: f64 },
-    UpdatePreview { normalized_x: f64 },
+    ShowPreview { edge_fraction: f64 },
+    UpdatePreview { edge_fraction: f64 },
     HidePreview,
-    CommitRequested { normalized_x: f64 },
+    CommitRequested { edge_fraction: f64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PointerSample {
-    pub normalized_x: f64,
+    pub edge_fraction: f64,
     pub distance_from_shared_edge: f64,
     pub outward_delta: f64,
     pub modifier_down: bool,
@@ -102,24 +102,28 @@ impl HandoffMachine {
                     && sample.outward_delta > 0.0
                     && (0.0..=2.0).contains(&sample.distance_from_shared_edge)
                 {
-                    let normalized_x = sample.normalized_x.clamp(0.0, 1.0);
-                    self.phase = HandoffPhase::Preparing { normalized_x };
-                    HandoffAction::CommitRequested { normalized_x }
+                    let edge_fraction = sample.edge_fraction.clamp(0.0, 1.0);
+                    self.phase = HandoffPhase::Preparing { edge_fraction };
+                    HandoffAction::CommitRequested { edge_fraction }
                 } else {
                     HandoffAction::None
                 }
             }
-            HandoffPhase::Previewing { normalized_x } => {
+            HandoffPhase::Previewing { edge_fraction } => {
                 if !sample.modifier_down {
-                    self.phase = HandoffPhase::Preparing { normalized_x };
-                    return HandoffAction::CommitRequested { normalized_x };
+                    self.phase = HandoffPhase::Preparing { edge_fraction };
+                    return HandoffAction::CommitRequested { edge_fraction };
                 }
                 if sample.distance_from_shared_edge > self.config.cancel_distance {
                     return self.cancel();
                 }
-                let next = sample.normalized_x.clamp(0.0, 1.0);
-                self.phase = HandoffPhase::Previewing { normalized_x: next };
-                HandoffAction::UpdatePreview { normalized_x: next }
+                let next = sample.edge_fraction.clamp(0.0, 1.0);
+                self.phase = HandoffPhase::Previewing {
+                    edge_fraction: next,
+                };
+                HandoffAction::UpdatePreview {
+                    edge_fraction: next,
+                }
             }
             HandoffPhase::Preparing { .. } | HandoffPhase::Switching | HandoffPhase::Failed => {
                 HandoffAction::None
@@ -174,7 +178,7 @@ mod tests {
 
     fn sample(modifier_down: bool, outward_delta: f64) -> PointerSample {
         PointerSample {
-            normalized_x: 0.4,
+            edge_fraction: 0.4,
             distance_from_shared_edge: 0.0,
             outward_delta,
             modifier_down,
@@ -191,7 +195,7 @@ mod tests {
         assert_eq!(machine.sample(sample(true, 0.0)), HandoffAction::None);
         assert_eq!(
             machine.sample(sample(true, 1.0)),
-            HandoffAction::CommitRequested { normalized_x: 0.4 }
+            HandoffAction::CommitRequested { edge_fraction: 0.4 }
         );
         assert_eq!(machine.sample(sample(true, 8.0)), HandoffAction::None);
     }

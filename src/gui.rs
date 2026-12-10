@@ -227,7 +227,7 @@ impl Render for PreviewView {
         };
         let width = preview.display_bounds.width.max(1.0);
         let height = preview.display_bounds.height.max(1.0);
-        let t = preview.normalized_x.clamp(0.0, 1.0);
+        let t = preview.edge_fraction.clamp(0.0, 1.0);
         let (x, y) = match preview.position {
             PicturePosition::Left => (width - 18.0, t * height),
             PicturePosition::Right => (0.0, t * height),

@@ -59,7 +59,7 @@ pub struct MonitorSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PreviewOverlay {
-    pub normalized_x: f64,
+    pub edge_fraction: f64,
     pub position: PicturePosition,
     pub display_bounds: LogicalBounds,
     pub destination: bool,
@@ -287,9 +287,9 @@ struct AgentState {
     outbox: VecDeque<AgentMessage>,
     handoff: Option<HandoffMachine>,
     outgoing_handoff_id: Option<Uuid>,
-    local_preview_x: Option<f64>,
+    local_preview_fraction: Option<f64>,
     remote_preview_id: Option<Uuid>,
-    remote_preview_x: Option<f64>,
+    remote_preview_fraction: Option<f64>,
     preview_active: bool,
     sequence: u64,
     started_at: Instant,
@@ -393,9 +393,9 @@ fn run_agent_inner(
         outbox: VecDeque::new(),
         handoff,
         outgoing_handoff_id: None,
-        local_preview_x: None,
+        local_preview_fraction: None,
         remote_preview_id: None,
-        remote_preview_x: None,
+        remote_preview_fraction: None,
         preview_active: false,
         sequence: 0,
         started_at: Instant::now(),
@@ -567,7 +567,7 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
         && peer_ready_recent(state)
         && local_ready(state);
     let sample = PointerSample {
-        normalized_x: along / (span - 1.0).max(1.0),
+        edge_fraction: along / (span - 1.0).max(1.0),
         distance_from_shared_edge,
         outward_delta,
         modifier_down: motion.modifier_pressed,
@@ -582,17 +582,17 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
     let direction = HandoffDirection::from_source(position);
     match action {
         HandoffAction::None => {}
-        HandoffAction::ShowPreview { normalized_x } => {
+        HandoffAction::ShowPreview { edge_fraction } => {
             let handoff_id = Uuid::new_v4();
             state.outgoing_handoff_id = Some(handoff_id);
-            state.local_preview_x = Some(normalized_x);
+            state.local_preview_fraction = Some(edge_fraction);
             state.preview_active = true;
-            queue_preview(state, handoff_id, normalized_x, direction);
+            queue_preview(state, handoff_id, edge_fraction, direction);
         }
-        HandoffAction::UpdatePreview { normalized_x } => {
-            state.local_preview_x = Some(normalized_x);
+        HandoffAction::UpdatePreview { edge_fraction } => {
+            state.local_preview_fraction = Some(edge_fraction);
             if let Some(handoff_id) = state.outgoing_handoff_id {
-                queue_preview(state, handoff_id, normalized_x, direction);
+                queue_preview(state, handoff_id, edge_fraction, direction);
             }
         }
         HandoffAction::HidePreview => {
@@ -604,12 +604,12 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
                     .outbox
                     .push_back(AgentMessage::CancelPreview { handoff_id });
             }
-            state.local_preview_x = None;
+            state.local_preview_fraction = None;
             state.preview_active = false;
         }
-        HandoffAction::CommitRequested { normalized_x } => {
+        HandoffAction::CommitRequested { edge_fraction } => {
             eprintln!("Edge handoff requested: {direction:?}");
-            state.local_preview_x = Some(normalized_x);
+            state.local_preview_fraction = Some(edge_fraction);
             let handoff_id = *state.outgoing_handoff_id.get_or_insert_with(Uuid::new_v4);
             {
                 state.outbox.retain(|message| {
@@ -617,7 +617,7 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
                 });
                 state.outbox.push_back(AgentMessage::PrepareHandoff {
                     handoff_id,
-                    normalized_x,
+                    edge_fraction,
                     direction,
                 });
             }
@@ -628,21 +628,21 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
 fn queue_preview(
     state: &mut AgentState,
     handoff_id: Uuid,
-    normalized_x: f64,
+    edge_fraction: f64,
     direction: HandoffDirection,
 ) {
     if let Some(AgentMessage::Preview {
-        normalized_x: queued_x,
+        edge_fraction: queued_fraction,
         ..
     }) = state.outbox.iter_mut().rev().find(|message| {
         matches!(message, AgentMessage::Preview { handoff_id: queued, .. } if *queued == handoff_id)
     }) {
-        *queued_x = normalized_x;
+        *queued_fraction = edge_fraction;
         return;
     }
     state.outbox.push_back(AgentMessage::Preview {
         handoff_id,
-        normalized_x,
+        edge_fraction,
         direction,
     });
 }
@@ -997,28 +997,28 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
         }
         AgentMessage::Preview {
             handoff_id,
-            normalized_x,
+            edge_fraction,
             direction,
         } => {
             validate_destination_handoff(state, direction)?;
             state.remote_preview_id = Some(handoff_id);
-            state.remote_preview_x = Some(normalized_x);
+            state.remote_preview_fraction = Some(edge_fraction);
             state.preview_active = true;
             state.last_action = Some(format!(
                 "Previewing handoff at {}%",
-                (normalized_x * 100.0).round()
+                (edge_fraction * 100.0).round()
             ));
         }
         AgentMessage::CancelPreview { handoff_id } => {
             if state.remote_preview_id == Some(handoff_id) {
                 state.remote_preview_id = None;
-                state.remote_preview_x = None;
+                state.remote_preview_fraction = None;
                 state.preview_active = false;
             }
         }
         AgentMessage::PrepareHandoff {
             handoff_id,
-            normalized_x,
+            edge_fraction,
             direction,
         } => {
             validate_destination_handoff(state, direction)?;
@@ -1032,10 +1032,10 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                     "destination picture position is not configured".into(),
                 )
             })?;
-            place_cursor(display, position, normalized_x, 8.0)?;
+            place_cursor(display, position, edge_fraction, 8.0)?;
             state.received_at_edge = true;
             state.remote_preview_id = Some(handoff_id);
-            state.remote_preview_x = Some(normalized_x);
+            state.remote_preview_fraction = Some(edge_fraction);
             state.preview_active = true;
             state
                 .outbox
@@ -1074,7 +1074,7 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                 }
             }
             state.outgoing_handoff_id = None;
-            state.local_preview_x = None;
+            state.local_preview_fraction = None;
             state.preview_active = false;
         }
         AgentMessage::SwitchResult {
@@ -1089,7 +1089,7 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                 ));
             }
             state.remote_preview_id = None;
-            state.remote_preview_x = None;
+            state.remote_preview_fraction = None;
             state.preview_active = false;
             state.uncertain = uncertain;
             state.last_action = Some(error.unwrap_or_else(|| {
@@ -1173,9 +1173,9 @@ fn reset_handoff(state: &mut AgentState) {
     }
     state.outbox.clear();
     state.outgoing_handoff_id = None;
-    state.local_preview_x = None;
+    state.local_preview_fraction = None;
     state.remote_preview_id = None;
-    state.remote_preview_x = None;
+    state.remote_preview_fraction = None;
     state.preview_active = false;
 }
 
@@ -1315,16 +1315,16 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         can_switch,
         preview_active: state.preview_active,
         overlay_preview: state
-            .remote_preview_x
-            .map(|normalized_x| (normalized_x, true))
+            .remote_preview_fraction
+            .map(|edge_fraction| (edge_fraction, true))
             .or_else(|| {
                 state
-                    .local_preview_x
-                    .map(|normalized_x| (normalized_x, false))
+                    .local_preview_fraction
+                    .map(|edge_fraction| (edge_fraction, false))
             })
-            .and_then(|(normalized_x, destination)| {
+            .and_then(|(edge_fraction, destination)| {
                 Some(PreviewOverlay {
-                    normalized_x,
+                    edge_fraction,
                     position: state.settings.local_position?,
                     display_bounds: active_screen(state)?.1,
                     destination,

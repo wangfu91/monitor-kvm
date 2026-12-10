@@ -147,7 +147,8 @@ pub enum AgentMessage {
     },
     Preview {
         handoff_id: Uuid,
-        normalized_x: f64,
+        #[serde(rename = "normalized_x")]
+        edge_fraction: f64,
         direction: HandoffDirection,
     },
     CancelPreview {
@@ -155,7 +156,8 @@ pub enum AgentMessage {
     },
     PrepareHandoff {
         handoff_id: Uuid,
-        normalized_x: f64,
+        #[serde(rename = "normalized_x")]
+        edge_fraction: f64,
         direction: HandoffDirection,
     },
     Prepared {
@@ -354,6 +356,15 @@ mod tests {
 
     use super::*;
     #[test]
+    fn edge_fraction_keeps_the_original_wire_field() {
+        for kind in ["preview", "prepare-handoff"] {
+            let legacy = serde_json::json!({"type":kind, "handoff_id":Uuid::nil(), "normalized_x":0.25, "direction":"bottom-to-top"});
+            let message: AgentMessage = serde_json::from_value(legacy.clone()).unwrap();
+            assert_eq!(serde_json::to_value(message).unwrap(), legacy);
+        }
+    }
+
+    #[test]
     fn noise_xx_authenticates_both_peers_and_encrypts_messages() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -389,7 +400,7 @@ mod tests {
         secure
             .send(&AgentMessage::Preview {
                 handoff_id: Uuid::nil(),
-                normalized_x: 0.25,
+                edge_fraction: 0.25,
                 direction: HandoffDirection::BottomToTop,
             })
             .unwrap();

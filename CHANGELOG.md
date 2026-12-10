@@ -6,6 +6,14 @@ and the project intends to use semantic versioning after its first tag.
 
 ## [Unreleased]
 
+- Configure the LG DualUp USB handoff in a macOS or Windows settings window.
+- Discover the peer on the LAN, pair by PIN, and drag it onto a local display edge.
+- Switch USB with an optional modifier and place the pointer on the receiving screen. Video inputs stay as configured.
+- Keep switching after the window closes. Reopen settings from the macOS Dock or Windows tray.
+- Remove the CLI, macOS menu bar entry, and legacy Linux DDC transport.
+
+## Earlier CLI prototype (untagged)
+
 ### Added
 
 - Initial safety-focused CLI for the LG DualUp 28MQ780 independent USB KVM.

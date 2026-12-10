@@ -8,7 +8,6 @@ publish = false
 
 [features]
 default = ["gui"]
-linux-ddc = ["dep:ddc-hi"]
 macos-hid = ["dep:hidapi"]
 windows-ddc = ["dep:windows-sys"]
 edge = ["dep:snow", "dep:sha2", "dep:hex", "dep:core-graphics", "dep:core-foundation", "macos-hid", "windows-ddc"]
@@ -41,9 +40,6 @@ sha2 = { version = "0.11.3", optional = true }
 snow = { version = "0.10.3", default-features = false, features = ["use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"], optional = true }
 uuid = { version = "1.29.3", features = ["serde", "v4"], optional = true }
 raw-window-handle = { version = "0.6.2", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-ddc-hi = { version = "0.4.1", default-features = false, features = ["ddc-i2c"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"], optional = true }

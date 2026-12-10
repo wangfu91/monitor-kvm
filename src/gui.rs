@@ -43,19 +43,11 @@ impl Global for RuntimeGlobal {}
 #[cfg(target_os = "windows")]
 mod tray {
     use super::*;
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum TrayState {
-        Ready,
-        Paused,
-        Attention,
-    }
-
     pub(super) struct TrayShell {
         icon: TrayIcon,
         status: MenuItem,
         switch: MenuItem,
         pause: MenuItem,
-        last_state: TrayState,
         last_tooltip: String,
     }
 
@@ -70,11 +62,13 @@ mod tray {
             let quit = MenuItem::with_id("quit", "Quit monitor-kvm", true, None);
             menu.append_items(&[&status, &switch, &pause, &open, &separator, &quit])
                 .map_err(|error| format!("build tray menu: {error}"))?;
+            let app_icon = Icon::from_resource(1, None)
+                .map_err(|error| format!("load MonitorKVM application icon: {error}"))?;
             let icon = TrayIconBuilder::new()
                 .with_id("monitor-kvm")
                 .with_menu(Box::new(menu))
                 .with_tooltip("monitor-kvm is starting")
-                .with_icon(tray_icon_image(TrayState::Attention)?)
+                .with_icon(app_icon)
                 .build()
                 .map_err(|error| format!("create tray icon: {error}"))?;
             Ok(Self {
@@ -82,19 +76,11 @@ mod tray {
                 status,
                 switch,
                 pause,
-                last_state: TrayState::Attention,
                 last_tooltip: "monitor-kvm is starting".into(),
             })
         }
 
         pub(super) fn update(&mut self, snapshot: &AgentSnapshot) {
-            let state = if snapshot.attention.is_some() {
-                TrayState::Attention
-            } else if snapshot.edge_paused {
-                TrayState::Paused
-            } else {
-                TrayState::Ready
-            };
             let status = snapshot.status_title();
             self.status.set_text(&status);
             self.switch.set_enabled(snapshot.can_switch);
@@ -103,79 +89,11 @@ mod tray {
             } else {
                 "Pause edge switching"
             });
-            if state != self.last_state {
-                if let Ok(icon) = tray_icon_image(state) {
-                    let _ = self.icon.set_icon(Some(icon));
-                }
-                self.last_state = state;
-            }
             if status != self.last_tooltip {
                 let _ = self.icon.set_tooltip(Some(&status));
                 self.last_tooltip = status;
             }
         }
-    }
-
-    fn tray_icon_image(state: TrayState) -> std::result::Result<Icon, String> {
-        const SIZE: usize = 32;
-        let mut rgba = vec![0_u8; SIZE * SIZE * 4];
-        let color = match state {
-            TrayState::Ready => [49, 94, 251],
-            TrayState::Paused => [102, 112, 133],
-            TrayState::Attention => [190, 111, 0],
-        };
-        for y in 2..30 {
-            for x in 2..30 {
-                let dx = x as i32 - 16;
-                let dy = y as i32 - 16;
-                if dx * dx + dy * dy <= 14 * 14 {
-                    set_pixel(&mut rgba, x, y, [color[0], color[1], color[2], 255]);
-                }
-            }
-        }
-        match state {
-            TrayState::Ready => {
-                for y in 8..24 {
-                    set_pixel(&mut rgba, 15, y, [255; 4]);
-                    set_pixel(&mut rgba, 16, y, [255; 4]);
-                }
-                for offset in 0..5 {
-                    set_pixel(&mut rgba, 11 + offset, 11 - offset, [255; 4]);
-                    set_pixel(&mut rgba, 20 - offset, 11 - offset, [255; 4]);
-                    set_pixel(&mut rgba, 11 + offset, 20 + offset, [255; 4]);
-                    set_pixel(&mut rgba, 20 - offset, 20 + offset, [255; 4]);
-                }
-            }
-            TrayState::Paused => {
-                for y in 9..23 {
-                    for x in 10..14 {
-                        set_pixel(&mut rgba, x, y, [255; 4]);
-                    }
-                    for x in 18..22 {
-                        set_pixel(&mut rgba, x, y, [255; 4]);
-                    }
-                }
-            }
-            TrayState::Attention => {
-                for y in 8..20 {
-                    for x in 14..18 {
-                        set_pixel(&mut rgba, x, y, [255; 4]);
-                    }
-                }
-                for y in 23..27 {
-                    for x in 14..18 {
-                        set_pixel(&mut rgba, x, y, [255; 4]);
-                    }
-                }
-            }
-        }
-        Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
-            .map_err(|error| format!("build tray icon pixels: {error}"))
-    }
-
-    fn set_pixel(rgba: &mut [u8], x: usize, y: usize, color: [u8; 4]) {
-        let offset = (y * 32 + x) * 4;
-        rgba[offset..offset + 4].copy_from_slice(&color);
     }
 }
 #[cfg(target_os = "windows")]
@@ -211,6 +129,8 @@ struct AppView {
     logo: std::sync::Arc<gpui::Image>,
     wallpaper: std::sync::Arc<gpui::Image>,
     digits: String,
+    pin_focus: gpui::FocusHandle,
+    pin_visible: bool,
 }
 
 struct PreviewView;
@@ -261,6 +181,8 @@ impl AppView {
         .detach();
         Self {
             digits: String::new(),
+            pin_focus: cx.focus_handle(),
+            pin_visible: false,
             page: Page::Handoff,
             modifier_picker: false,
             last_modifier: HandoffModifier::Control,
@@ -551,34 +473,66 @@ impl AppView {
                     controls.child(format!("Enter {pin} on Windows (valid for two minutes)"));
             }
         } else {
-            controls = controls.child(format!(
-                "Enter the Mac PIN: {}",
-                "•".repeat(self.digits.len())
-            ));
-            let mut keypad = div().flex().gap_2();
-            for digit in 0..10usize {
-                keypad = keypad.child(
-                    div()
-                        .id(("digit", digit))
-                        .px_2()
-                        .cursor_pointer()
-                        .child(digit.to_string())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.digits.push(char::from(b'0' + digit as u8));
-                            if this.digits.len() == 6 {
-                                let pin = std::mem::take(&mut this.digits);
-                                this.command(AgentCommand::EnterPin(pin), cx);
+            let empty = self.digits.is_empty();
+            controls = controls.child("Enter the Mac PIN").child(
+                div()
+                    .id("pairing-pin")
+                    .track_focus(&self.pin_focus)
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .focus(|field| field.border_color(rgb(ACCENT)))
+                    .bg(rgb(SURFACE))
+                    .px_3()
+                    .py_2()
+                    .w(px(160.))
+                    .text_color(rgb(if empty { MUTED } else { INK }))
+                    .child(if empty {
+                        "6-digit PIN".into()
+                    } else {
+                        "•".repeat(self.digits.len())
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| window.focus(&this.pin_focus, cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = &event.keystroke;
+                        if key.modifiers.alt || key.modifiers.platform {
+                            return;
+                        }
+                        if key.modifiers.control {
+                            if key.key != "v" || key.modifiers.shift {
+                                return;
                             }
-                            cx.notify();
-                        })),
-                );
-            }
-            controls = controls.child(keypad.child(option_button("Clear", false).on_click(
-                cx.listener(|this, _, _, cx| {
-                    this.digits.clear();
-                    cx.notify();
-                }),
-            )));
+                            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                            else {
+                                return;
+                            };
+                            let pin = text.trim();
+                            if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+                                return;
+                            }
+                            this.digits = pin.to_owned();
+                        } else if key.key == "backspace" {
+                            this.digits.pop();
+                        } else if key.key == "escape" {
+                            this.digits.clear();
+                        } else {
+                            let digit = key.key_char.as_deref().unwrap_or(&key.key);
+                            if digit.len() != 1
+                                || !digit.as_bytes()[0].is_ascii_digit()
+                                || event.is_held
+                            {
+                                return;
+                            }
+                            this.digits.push_str(digit);
+                        }
+                        if this.digits.len() == 6 {
+                            let pin = std::mem::take(&mut this.digits);
+                            this.command(AgentCommand::EnterPin(pin), cx);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            );
         }
         controls
     }
@@ -595,8 +549,18 @@ impl AppView {
 }
 
 impl Render for AppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = cx.global::<RuntimeGlobal>().runtime.snapshot();
+        let pin_visible = self.page == Page::Pairing
+            && !snapshot.has_peer_trust
+            && snapshot.local.platform != PlatformKind::Macos;
+        if pin_visible && !self.pin_visible {
+            window.focus(&self.pin_focus, cx);
+        } else if !pin_visible {
+            self.digits.clear();
+        }
+        self.pin_visible = pin_visible;
+
         let paired = snapshot.peer.as_ref().is_some_and(|p| p.connected);
         let mut sidebar = div()
             .w(px(148.))
@@ -626,7 +590,10 @@ impl Render for AppView {
                     .hover(|d| d.bg(rgb(0x494044)))
                     .child(symbol)
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.page == page && this.pin_visible {
+                            window.focus(&this.pin_focus, cx);
+                        }
                         this.page = page;
                         this.modifier_picker = false;
                         cx.notify();
@@ -654,8 +621,8 @@ impl Render for AppView {
                 body = body
                     .child(self.layout(
                         &snapshot,
-                        f32::from(_window.viewport_size().width) - 194.,
-                        (f32::from(_window.viewport_size().height) - 290.).clamp(250., 440.),
+                        f32::from(window.viewport_size().width) - 194.,
+                        (f32::from(window.viewport_size().height) - 290.).clamp(250., 440.),
                         cx,
                     ))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(

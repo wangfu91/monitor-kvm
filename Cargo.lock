@@ -2897,6 +2897,7 @@ dependencies = [
  "core-foundation",
  "core-graphics 0.25.0",
  "directories",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "hex",

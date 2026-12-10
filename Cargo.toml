@@ -63,6 +63,9 @@ name = "monitor-kvm-gui"
 path = "src/bin/monitor-kvm-gui.rs"
 required-features = ["gui"]
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [profile.release]
 lto = true
 codegen-units = 1

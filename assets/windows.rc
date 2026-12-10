@@ -1,0 +1,2 @@
+// GPUI loads resource 1 for its Windows window class.
+1 ICON "MonitorKVM.ico"

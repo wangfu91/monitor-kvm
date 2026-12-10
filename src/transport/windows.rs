@@ -91,14 +91,6 @@ fn map_api_error(context: &str, error: io::Error) -> AppError {
     }
 }
 
-fn indeterminate_set_error(error: AppError) -> AppError {
-    let message = format!("{error}; Set outcome is indeterminate and will not be retried");
-    match error {
-        AppError::PermissionDenied(_) => AppError::PermissionDenied(message),
-        _ => AppError::Transport(message),
-    }
-}
-
 unsafe extern "system" fn collect_monitor(
     monitor: HMONITOR,
     _device_context: HDC,
@@ -297,7 +289,7 @@ impl KvmDevice for WindowsDevice {
         if succeeded == 0 {
             let os_error = io::Error::last_os_error();
             let error = map_api_error(&format!("set VCP 0x{code:02x}={value}"), os_error);
-            return Err(indeterminate_set_error(error));
+            return Err(AppError::indeterminate_set("set Windows VCP", error));
         }
         Ok(WriteReceipt {
             disconnect_expected: false,

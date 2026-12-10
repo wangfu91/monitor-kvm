@@ -19,7 +19,6 @@ use crate::error::{AppError, Result};
 
 use super::{
     PlatformKind,
-    identity::MonitorFingerprint,
     pairing::{AGENT_PROTOCOL_VERSION, DUALUP_PROFILE_ID, PeerAdvertisement},
 };
 
@@ -170,14 +169,6 @@ fn properties_for(advertisement: &PeerAdvertisement) -> HashMap<String, String> 
             platform_value(advertisement.platform).into(),
         ),
         ("profile".into(), advertisement.profile_id.clone()),
-        (
-            "fingerprint".into(),
-            advertisement.monitor_fingerprint.as_str().into(),
-        ),
-        (
-            "product".into(),
-            format!("{:04x}", advertisement.product_code),
-        ),
         ("name".into(), advertisement.computer_name.clone()),
     ])
 }
@@ -229,22 +220,12 @@ fn advertisement_from_service_info(info: &impl ServiceRecord) -> Result<PeerAdve
         }
     };
     let profile_id = required_property(info, "profile")?;
-    let monitor_fingerprint = serde_json::from_value(serde_json::Value::String(required_property(
-        info,
-        "fingerprint",
-    )?))
-    .map_err(|error| AppError::Protocol(format!("invalid monitor fingerprint: {error}")))?;
-    let product_code = u16::from_str_radix(&required_property(info, "product")?, 16)
-        .map_err(|error| AppError::Protocol(format!("invalid mDNS product code: {error}")))?;
-
     Ok(PeerAdvertisement {
         protocol_version,
         instance_id,
         computer_name: required_property(info, "name")?,
         platform,
         profile_id,
-        monitor_fingerprint,
-        product_code,
         port: info.port(),
     })
 }
@@ -253,8 +234,6 @@ pub fn local_advertisement(
     instance_id: Uuid,
     computer_name: String,
     platform: PlatformKind,
-    monitor_fingerprint: MonitorFingerprint,
-    product_code: u16,
     port: u16,
 ) -> PeerAdvertisement {
     PeerAdvertisement {
@@ -263,8 +242,6 @@ pub fn local_advertisement(
         computer_name,
         platform,
         profile_id: DUALUP_PROFILE_ID.into(),
-        monitor_fingerprint,
-        product_code,
         port,
     }
 }
@@ -272,43 +249,12 @@ pub fn local_advertisement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::identity::{DisplayIdentity, LogicalBounds, PixelSize};
-
-    fn fingerprint() -> MonitorFingerprint {
-        DisplayIdentity {
-            display_id: "test".into(),
-            manufacturer: "GSM".into(),
-            product_code: 0x5bf5,
-            model_name: None,
-            text_serial: Some("serial".into()),
-            numeric_serial: None,
-            logical_bounds: LogicalBounds {
-                x: 0.0,
-                y: 0.0,
-                width: 1.0,
-                height: 1.0,
-            },
-            native_size: PixelSize {
-                width: 2560,
-                height: 1440,
-            },
-            online: true,
-            active: true,
-            built_in: false,
-        }
-        .normalized_monitor_identity()
-        .unwrap()
-        .fingerprint
-    }
-
     #[test]
     fn txt_properties_round_trip_without_raw_serial() {
         let advert = local_advertisement(
             Uuid::new_v4(),
             "Mac mini".into(),
             PlatformKind::Macos,
-            fingerprint(),
-            0x5bf6,
             38455,
         );
         let properties = properties_for(&advert);

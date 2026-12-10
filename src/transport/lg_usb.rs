@@ -2,9 +2,6 @@
 
 use std::{thread, time::Duration};
 
-#[cfg(feature = "edge")]
-use std::ffi::CStr;
-
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 
 use crate::{
@@ -21,40 +18,6 @@ use super::{
 };
 
 pub(crate) struct LgUsbTransport;
-
-#[cfg(feature = "edge")]
-pub(crate) struct LgUsbPresence(HidApi);
-
-#[cfg(feature = "edge")]
-impl LgUsbPresence {
-    pub(crate) fn new() -> Result<Self> {
-        HidApi::new()
-            .map(Self)
-            .map_err(|error| map_hid_error("initialize HIDAPI", error))
-    }
-
-    pub(crate) fn control_path(&mut self, profile: &MonitorProfile) -> Result<Option<&CStr>> {
-        let matcher = &profile.matchers.macos;
-        self.0
-            .reset_devices()
-            .and_then(|()| self.0.add_devices(matcher.vendor_id, matcher.product_id))
-            .map_err(|error| map_hid_error("enumerate the LG USB control interface", error))?;
-        let mut controls = self
-            .0
-            .device_list()
-            .filter(|device| matches(device, profile));
-        let path = controls.next().map(DeviceInfo::path);
-        Ok(path.filter(|_| controls.next().is_none()))
-    }
-
-    pub(crate) fn open_control(&self, path: &CStr) -> Result<Box<dyn KvmDevice>> {
-        let device = self
-            .0
-            .open_path(path)
-            .map_err(|error| map_hid_error("open LG monitor control interface", error))?;
-        Ok(Box::new(LgUsbDevice { device }))
-    }
-}
 
 #[cfg(target_os = "macos")]
 const BACKEND: &str = "macos-lg-hid";
@@ -104,19 +67,11 @@ fn send(device: &HidDevice, report: &[u8]) -> Result<()> {
         .map_err(|error| map_hid_error("write LG HID report", error))?;
     if written < report.len() || (cfg!(target_os = "macos") && written != report.len()) {
         return Err(AppError::Transport(format!(
-            "short LG HID write: wrote {written} of {} bytes; outcome is indeterminate and will not be retried",
+            "short LG HID write: wrote {written} of {} bytes",
             report.len()
         )));
     }
     Ok(())
-}
-
-fn indeterminate_set_error(phase: &str, error: AppError) -> AppError {
-    let message = format!("{phase}: {error}; Set outcome is indeterminate and will not be retried");
-    match error {
-        AppError::PermissionDenied(_) => AppError::PermissionDenied(message),
-        _ => AppError::Transport(message),
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -163,12 +118,15 @@ impl KvmDevice for LgUsbDevice {
     fn write_vcp_once(&mut self, code: u8, value: u16) -> Result<WriteReceipt> {
         let frames = set_vcp_frames(code, value)?;
         send(&self.device, &frames.submit)
-            .map_err(|error| indeterminate_set_error("send LG Set submit report", error))?;
+            .map_err(|error| AppError::indeterminate_set("send LG Set submit report", error))?;
         #[cfg(target_os = "macos")]
         if let Err(error) = send(&self.device, &frames.request_reply)
             && !is_expected_set_disconnect(&error)
         {
-            return Err(indeterminate_set_error("send LG Set reply request", error));
+            return Err(AppError::indeterminate_set(
+                "send LG Set reply request",
+                error,
+            ));
         }
         Ok(WriteReceipt {
             disconnect_expected: true,

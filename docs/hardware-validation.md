@@ -1,10 +1,15 @@
 # LG DualUp 28MQ780 hardware validation
 
-This record describes the hardware acceptance performed for the pre-tag v0.1
-implementation. It deliberately omits the monitor serial number and other
+This record separates GUI acceptance from the earlier, untagged CLI tests. It deliberately omits the monitor serial number and other
 personal identifiers.
 
-## Result
+## GUI acceptance
+
+The owner tested a physical Mac and Windows PC with the GUI from commit `e7a8177`. Crossing the Samsung screen’s right edge transferred USB to Windows. Crossing back restored USB to the Mac. Cursor height matched in both directions and the video inputs stayed in place. Closing the Mac settings window also allowed round trips during GUI acceptance.
+
+The subsequent draggable layout was checked in the running macOS app. A physical round trip on the final public-candidate revision is still pending.
+
+## Earlier CLI result
 
 The production `monitor-kvm` CLI successfully enumerated, read, and switched
 the independent USB upstream from Linux, macOS, and Windows. Switching the USB
@@ -88,24 +93,6 @@ The following behavior was verified on the Windows PC:
 - Each changing command sent one Set request with no retry or verification
   write.
 
-## Automated coverage
+## Scope
 
-GitHub Actions covers Ubuntu, macOS, and Windows for formatting, strict Clippy,
-unit tests, and release builds. Tests cover profile matching, Windows monitor
-interface-path parsing, state mapping, aliases, no-op switching, failed-read
-safety, single write attempts, LG HID packet fixtures, malformed responses,
-known checksums, and stable JSON errors.
-
-Hardware writes are intentionally excluded from automated CI.
-
-## Remaining limits
-
-- Only this LG DualUp model and identifier set has been tested.
-- Non-PBP video-input switching, GUI automation, hotkeys, and pointer-edge
-  switching are not implemented.
-- Sleep/wake cycles, hot-plug churn, multiple matching monitors, and long-term
-  daily reliability need further observation.
-- The Linux dependency chain currently includes legacy `serde_yaml 0.7.5`
-  through `ddc-hi` and `mccs-db`; this is tracked in
-  [issue #2](https://github.com/wangfu91/monitor-kvm/issues/2) until an
-  upstream upgrade or replacement is available.
+The Linux results above describe the earlier CLI. The current GUI targets macOS and Windows on this DualUp model. Sleep/wake, hot-plug churn and long-running reliability require further hardware testing.

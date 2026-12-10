@@ -83,7 +83,7 @@ mod platform {
     use super::*;
 
     const IDENTITY_FILE: &str = "agent-identity.dpapi";
-    const TRUST_FILE: &str = "peer-trust.dpapi";
+    const TRUST_FILE: &str = "peer-trust-pin-v2.dpapi";
 
     pub(super) fn load_or_create() -> Result<StaticKeypair> {
         let path = protected_path(IDENTITY_FILE)?;
@@ -257,7 +257,7 @@ mod platform {
 
     const KEYCHAIN_SERVICE: &str = "dev.monitor-kvm.agent-identity";
     const KEYCHAIN_ACCOUNT: &str = "noise-static-key-v1";
-    const KEYCHAIN_TRUST_ACCOUNT: &str = "peer-trust-v1";
+    const KEYCHAIN_TRUST_ACCOUNT: &str = "peer-trust-pin-v2";
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25_300;
 
     pub(super) fn load_or_create() -> Result<StaticKeypair> {

@@ -1,6 +1,6 @@
 # Contributing to monitor-kvm
 
-Thank you for helping make monitor KVM control safer and more portable.
+This personal project targets the LG DualUp 28MQ780 on macOS and Windows. Please discuss additional hardware or platform support before submitting an implementation.
 
 ## License and sign-off
 
@@ -34,15 +34,14 @@ one request and must not retry.
 
 ## Local checks
 
-On Debian/Ubuntu, install `pkg-config` and `libudev-dev`, then run:
+Run these checks on macOS or Windows:
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
-cargo build --release --all-features
+cargo build --locked --bin monitor-kvm-gui
 cargo deny check licenses
 ```
 
-Hardware writes are never part of automated tests. Run `list`, `status`, and
-`doctor` first, and obtain explicit consent before a manual switching test.
+Hardware writes are never part of automated tests. Check the detected hardware, USB upstream and peer status in the GUI, and obtain explicit consent before a manual switching test.

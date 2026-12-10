@@ -21,8 +21,6 @@ pub mod lg_hid_protocol;
     all(target_os = "windows", feature = "edge")
 ))]
 pub(crate) mod lg_usb;
-#[cfg(all(target_os = "linux", feature = "linux-ddc"))]
-mod linux;
 #[cfg(all(target_os = "windows", feature = "windows-ddc"))]
 mod windows;
 
@@ -55,10 +53,6 @@ pub trait PlatformTransport {
 }
 
 pub fn platform_transport() -> Result<Box<dyn PlatformTransport>> {
-    #[cfg(all(target_os = "linux", feature = "linux-ddc"))]
-    {
-        return Ok(Box::new(linux::LinuxTransport));
-    }
     #[cfg(all(target_os = "macos", feature = "macos-hid"))]
     {
         return Ok(Box::new(lg_usb::LgUsbTransport));

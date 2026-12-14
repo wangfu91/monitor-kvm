@@ -1,5 +1,7 @@
 # LG DualUp 28MQ780 hardware validation
 
+See the [single-picture investigation](dualup-single-picture.md) for a separate USB-C-only video test. The PBP results below do not establish single-picture switching.
+
 This record separates GUI acceptance from the earlier, untagged CLI tests. It deliberately omits the monitor serial number and other
 personal identifiers.
 

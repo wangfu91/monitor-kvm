@@ -8,7 +8,7 @@ publish = false
 
 [features]
 default = ["gui"]
-macos-hid = ["dep:hidapi"]
+macos-hid = ["dep:hidapi", "dep:objc"]
 windows-ddc = ["dep:windows-sys"]
 edge = ["dep:snow", "dep:sha2", "dep:hex", "dep:core-graphics", "dep:core-foundation", "macos-hid", "windows-ddc"]
 gui = [
@@ -23,7 +23,6 @@ gui = [
     "dep:raw-window-handle",
     "dep:security-framework",
     "dep:plist",
-    "dep:objc",
 ]
 
 [dependencies]

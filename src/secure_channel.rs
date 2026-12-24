@@ -38,11 +38,19 @@ impl<S: Read + Write> Channel<S> {
     }
 
     pub(crate) fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
-        let ciphertext = read_u32_frame(&mut self.stream, MAX_PLAINTEXT + 16)?;
+        let ciphertext = read_transport_frame(&mut self.stream)?;
+        self.decode(&ciphertext)
+    }
+
+    pub(crate) fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    pub(crate) fn decode<T: DeserializeOwned>(&mut self, ciphertext: &[u8]) -> Result<T> {
         let mut plaintext = vec![0u8; ciphertext.len()];
         let read = self
             .noise
-            .read_message(&ciphertext, &mut plaintext)
+            .read_message(ciphertext, &mut plaintext)
             .map_err(|error| AppError::Protocol(format!("decrypt peer message: {error}")))?;
         plaintext.truncate(read);
         serde_json::from_slice(&plaintext)
@@ -76,14 +84,17 @@ pub(crate) fn read_u16_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
 }
 
 fn write_u32_frame(stream: &mut impl Write, payload: &[u8]) -> Result<()> {
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
     stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .and_then(|_| stream.write_all(payload))
+        .write_all(&frame)
         .and_then(|_| stream.flush())
         .map_err(|error| AppError::Transport(format!("write encrypted peer frame: {error}")))
 }
 
-fn read_u32_frame(stream: &mut impl Read, maximum: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_transport_frame(stream: &mut impl Read) -> Result<Vec<u8>> {
+    let maximum = MAX_PLAINTEXT + 16;
     let mut length = [0u8; 4];
     stream
         .read_exact(&mut length)

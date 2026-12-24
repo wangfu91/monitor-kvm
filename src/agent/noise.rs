@@ -139,15 +139,13 @@ impl HandoffDirection {
 #[serde(rename_all = "kebab-case")]
 pub enum SwitchReadiness {
     Unavailable,
+    DesktopUnavailable,
+    DisplayUnavailable,
     ManualOnly,
     ManualAndEdge,
 }
 
 impl SwitchReadiness {
-    pub fn allows_manual(self) -> bool {
-        self != Self::Unavailable
-    }
-
     pub fn new(available: bool, edge_paused: bool) -> Self {
         match (available, edge_paused) {
             (false, _) => Self::Unavailable,
@@ -165,11 +163,9 @@ pub enum AgentMessage {
         position: Option<PicturePosition>,
         revision: (u64, u8),
         modifier: super::settings::HandoffModifier,
-        sequence: u64,
     },
     Preview {
         handoff_id: Uuid,
-        #[serde(rename = "normalized_x")]
         edge_fraction: f64,
         direction: HandoffDirection,
     },
@@ -178,7 +174,6 @@ pub enum AgentMessage {
     },
     PrepareHandoff {
         handoff_id: Uuid,
-        #[serde(rename = "normalized_x")]
         edge_fraction: f64,
         direction: HandoffDirection,
     },
@@ -227,6 +222,14 @@ pub struct SecureTransport<S> {
     transcript: Vec<u8>,
 }
 
+impl SecureTransport<std::net::TcpStream> {
+    pub(super) fn socket(&self) -> &std::net::TcpStream {
+        self.channel.stream()
+    }
+    pub(super) fn decode(&mut self, frame: &[u8]) -> Result<AgentMessage> {
+        self.channel.decode(frame)
+    }
+}
 impl<S> SecureTransport<S> {
     pub fn remote_hello(&self) -> &PeerHello {
         &self.remote_hello
@@ -378,15 +381,6 @@ mod tests {
 
     use super::*;
     #[test]
-    fn edge_fraction_keeps_the_original_wire_field() {
-        for kind in ["preview", "prepare-handoff"] {
-            let legacy = serde_json::json!({"type":kind, "handoff_id":Uuid::nil(), "normalized_x":0.25, "direction":"bottom-to-top"});
-            let message: AgentMessage = serde_json::from_value(legacy.clone()).unwrap();
-            assert_eq!(serde_json::to_value(message).unwrap(), legacy);
-        }
-    }
-
-    #[test]
     fn noise_xx_authenticates_both_peers_and_encrypts_messages() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -472,7 +466,6 @@ mod tests {
                 position: None,
                 revision: (0, 0),
                 modifier: super::super::settings::HandoffModifier::Control,
-                sequence: 1,
             };
             let wire = serde_json::to_vec(&heartbeat).unwrap();
             let AgentMessage::Heartbeat { ready, .. } = serde_json::from_slice(&wire).unwrap()
@@ -480,7 +473,6 @@ mod tests {
                 panic!("expected heartbeat")
             };
             assert_eq!(ready, expected);
-            assert_eq!(ready.allows_manual(), available);
         }
     }
 

@@ -20,7 +20,7 @@ impl Default for GestureConfig {
             corner_guard: 24.0,
             cancel_distance: 24.0,
             intent_window_millis: 300,
-            cooldown_millis: 750,
+            cooldown_millis: 120,
         }
     }
 }
@@ -186,6 +186,19 @@ mod tests {
             ready: true,
             now_millis: 100,
         }
+    }
+
+    #[test]
+    fn reverse_crossing_rearms_after_short_cooldown() {
+        let mut machine = HandoffMachine::new(PicturePosition::Right, GestureConfig::default());
+        machine.complete(0);
+        let mut push = sample(true, 1.);
+        assert_eq!(machine.sample(push), HandoffAction::None);
+        push.now_millis = 120;
+        assert!(matches!(
+            machine.sample(push),
+            HandoffAction::CommitRequested { .. }
+        ));
     }
 
     #[test]

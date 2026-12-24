@@ -23,11 +23,30 @@ pub struct PointerMotion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     PointerMotion(PointerMotion),
+    #[cfg(target_os = "windows")]
+    SessionChanged(&'static str),
     ShortcutArmed,
     ShortcutReleased,
     ShortcutRegistrationFailed(String),
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct EventSender(std::sync::mpsc::Sender<InputEvent>, std::thread::Thread);
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl EventSender {
+    fn channel() -> (Self, Receiver<InputEvent>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (Self(tx, std::thread::current()), rx)
+    }
+    fn send(
+        &self,
+        event: InputEvent,
+    ) -> std::result::Result<(), std::sync::mpsc::SendError<InputEvent>> {
+        self.0.send(event)?;
+        self.1.unpark();
+        Ok(())
+    }
+}
 pub struct InputService {
     inner: platform::PlatformInputService,
     events: Receiver<InputEvent>,
@@ -91,14 +110,20 @@ mod platform {
         sync::{
             Arc,
             atomic::{AtomicIsize, Ordering},
-            mpsc::{self, Sender},
+            mpsc,
         },
         thread::{self, JoinHandle},
     };
 
     use windows_sys::Win32::{
         Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        System::LibraryLoader::GetModuleHandleW,
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::{
+                NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+                WTSUnRegisterSessionNotification,
+            },
+        },
         UI::{
             Input::{
                 GetRawInputData,
@@ -114,7 +139,9 @@ mod platform {
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
                 GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW,
                 PostQuitMessage, RegisterClassW, SetCursorPos, SetTimer, SetWindowLongPtrW,
-                TranslateMessage, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_TIMER, WNDCLASSW,
+                TranslateMessage, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_INPUT, WM_TIMER,
+                WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
+                WTS_REMOTE_CONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
             },
         },
     };
@@ -132,7 +159,7 @@ mod platform {
     }
 
     struct WindowState {
-        events: Sender<InputEvent>,
+        events: super::EventSender,
         modifier: HandoffModifier,
         shortcut: Option<(Shortcut, u32)>,
         shortcut_armed: bool,
@@ -148,7 +175,7 @@ mod platform {
                 .transpose()?;
             let hwnd = Arc::new(AtomicIsize::new(0));
             let worker_hwnd = hwnd.clone();
-            let (events_tx, events_rx) = mpsc::channel();
+            let (events_tx, events_rx) = super::EventSender::channel();
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
                 .name("monitor-kvm-input".into())
@@ -201,7 +228,7 @@ mod platform {
 
     fn run_message_window(
         published_hwnd: Arc<AtomicIsize>,
-        events: Sender<InputEvent>,
+        events: super::EventSender,
         modifier: HandoffModifier,
         shortcut: Option<(Shortcut, u32)>,
         ready: &mpsc::SyncSender<Result<()>>,
@@ -288,6 +315,12 @@ mod platform {
                 SetTimer(hwnd, RELEASE_TIMER_ID, 16, None);
             }
         }
+        // Keep periodic enumeration as a fallback if Terminal Services is not ready.
+        if unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) } == 0 {
+            let _ = state.events.send(InputEvent::SessionChanged(
+                "notification-registration-failed",
+            ));
+        }
         published_hwnd.store(hwnd as isize, Ordering::Release);
         ready.send(Ok(())).map_err(|_| {
             AppError::Transport("Windows input observer startup was abandoned".into())
@@ -324,6 +357,21 @@ mod platform {
     ) -> LRESULT {
         let state = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
         match message {
+            WM_WTSSESSION_CHANGE if !state.is_null() => {
+                let reason = match wparam as u32 {
+                    WTS_CONSOLE_CONNECT => "console-connect",
+                    WTS_CONSOLE_DISCONNECT => "console-disconnect",
+                    WTS_REMOTE_CONNECT => "remote-connect",
+                    WTS_REMOTE_DISCONNECT => "remote-disconnect",
+                    WTS_SESSION_LOCK => "lock",
+                    WTS_SESSION_UNLOCK => "unlock",
+                    _ => return 0,
+                };
+                let state = unsafe { &mut *state };
+                state.shortcut_armed = false;
+                let _ = state.events.send(InputEvent::SessionChanged(reason));
+                return 0;
+            }
             WM_INPUT if !state.is_null() => {
                 unsafe { handle_raw_input(&mut *state, lparam) };
             }
@@ -348,6 +396,7 @@ mod platform {
                 return 0;
             }
             WM_DESTROY => {
+                unsafe { WTSUnRegisterSessionNotification(hwnd) };
                 unsafe { PostQuitMessage(0) };
                 return 0;
             }
@@ -458,7 +507,7 @@ mod platform {
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
-            mpsc::{self, Sender},
+            mpsc,
         },
         thread::{self, JoinHandle},
         time::Duration,
@@ -498,7 +547,7 @@ mod platform {
                 .transpose()?;
             let stop = Arc::new(AtomicBool::new(false));
             let worker_stop = stop.clone();
-            let (events_tx, events_rx) = mpsc::channel();
+            let (events_tx, events_rx) = super::EventSender::channel();
             let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
                 .name("monitor-kvm-event-tap".into())
@@ -546,7 +595,7 @@ mod platform {
 
     fn run_event_tap(
         stop: Arc<AtomicBool>,
-        events: Sender<InputEvent>,
+        events: super::EventSender,
         modifier: HandoffModifier,
         shortcut: Option<(Shortcut, u16)>,
         ready: &mpsc::SyncSender<Result<()>>,
@@ -612,7 +661,7 @@ mod platform {
     }
 
     fn process_event(
-        events: &Sender<InputEvent>,
+        events: &super::EventSender,
         state: &mut TapState,
         modifier: HandoffModifier,
         shortcut: Option<&(Shortcut, u16)>,
@@ -680,7 +729,7 @@ mod platform {
     }
 
     fn maybe_release_shortcut(
-        events: &Sender<InputEvent>,
+        events: &super::EventSender,
         state: &mut TapState,
         shortcut: &Shortcut,
         flags: CGEventFlags,

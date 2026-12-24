@@ -139,6 +139,8 @@ impl HandoffDirection {
 #[serde(rename_all = "kebab-case")]
 pub enum SwitchReadiness {
     Unavailable,
+    DesktopUnavailable,
+    DisplayUnavailable,
     ManualOnly,
     ManualAndEdge,
 }
@@ -227,6 +229,14 @@ pub struct SecureTransport<S> {
     transcript: Vec<u8>,
 }
 
+impl SecureTransport<std::net::TcpStream> {
+    pub(super) fn socket(&self) -> &std::net::TcpStream {
+        self.channel.stream()
+    }
+    pub(super) fn decode(&mut self, frame: &[u8]) -> Result<AgentMessage> {
+        self.channel.decode(frame)
+    }
+}
 impl<S> SecureTransport<S> {
     pub fn remote_hello(&self) -> &PeerHello {
         &self.remote_hello

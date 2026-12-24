@@ -17,7 +17,7 @@ impl ReceiveGuard {
         self.landed.is_some()
     }
 
-    // Never let queued pre-warp motion release a new guard. After two seconds
+    // Never let queued pre-warp motion release a new guard. After 650 ms
     // allow a deliberate new push, but not continuous pressure or a parked cursor.
     pub fn blocks(
         &mut self,
@@ -40,7 +40,7 @@ impl ReceiveGuard {
         if inside && pushing && distance.abs() <= 2. {
             let previous = self.last_push.replace(at);
             if fresh
-                && at.duration_since(start) >= Duration::from_secs(2)
+                && at.duration_since(start) >= Duration::from_millis(650)
                 && previous.is_none_or(|prev| {
                     at.saturating_duration_since(prev) >= Duration::from_millis(400)
                 })
@@ -83,6 +83,27 @@ pub(super) fn resolve_display<'a>(
     matches.next().is_none().then_some(found)
 }
 
+// OS numbering is session-local. Never persist a guessed match and never
+// override positive evidence that the sole monitor is a different device.
+pub(super) fn runtime_display<'a>(
+    id: &str,
+    key: Option<&str>,
+    keys: &'a [(String, Option<String>)],
+) -> Option<&'a str> {
+    if let Some(key) = key {
+        let mut matches = keys.iter().filter(|(_, k)| k.as_deref() == Some(key));
+        if let Some((found, _)) = matches.next() {
+            return matches.next().is_none().then_some(found);
+        }
+    } else if let Some((found, _)) = keys.iter().find(|(name, _)| name == id) {
+        return Some(found);
+    }
+    match keys {
+        [(only, hardware)] if key.is_none() || hardware.is_none() => Some(only),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +136,34 @@ mod tests {
         assert!(!adopt_layout(left, left, true));
         assert!(!adopt_layout(right, left, false));
         assert!(!adopt_layout(left, ((6, 0), right.1, right.2), false));
+    }
+    #[test]
+    fn rdp_renumbering_is_temporary_and_conflicts_are_not_guessed() {
+        let mut displays = vec![("DISPLAY17".into(), None)];
+        assert_eq!(
+            runtime_display("DISPLAY1", None, &displays),
+            Some("DISPLAY17")
+        );
+        assert_eq!(
+            runtime_display("DISPLAY1", Some("physical"), &displays),
+            Some("DISPLAY17")
+        );
+        displays[0].1 = Some("other".into());
+        assert_eq!(
+            runtime_display("DISPLAY1", Some("physical"), &displays),
+            None
+        );
+        assert_eq!(
+            runtime_display("DISPLAY1", None, &displays),
+            Some("DISPLAY17")
+        );
+        displays.push(("DISPLAY2".into(), Some("physical".into())));
+        assert_eq!(runtime_display("DISPLAY1", None, &displays), None);
+        assert_eq!(
+            runtime_display("DISPLAY1", Some("physical"), &displays),
+            Some("DISPLAY2")
+        );
+        assert_eq!(runtime_display("DISPLAY1", None, &[]), None);
     }
     #[test]
     fn rebind_only_unique_match() {

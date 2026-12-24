@@ -115,3 +115,47 @@ both hosts around the failure. USB false on the non-owner is expected. Raw
 cursor coordinates, keystrokes, pairing codes and display serials are omitted.
 When the saved hardware identity cannot be matched uniquely, reselect the
 screen explicitly. Displays without a usable serial retain OS ID matching.
+
+## Edge latency measurements
+
+Use the same handoff ID in the two local logs. All performance fields ending
+in _us use monotonic microseconds within one host. Keep moving the physical
+mouse through the crossing. Repeat in both directions, including a quick
+return after moving inward, and compare cached and uncached requests.
+
+- Source — edge_to_enqueue, prepare_send, edge_to_prepared, queue, open, read,
+  edge_to_set_start, set_call and edge_to_set_return. The edge_to values are
+  cumulative. Check warm for handle reuse, cached for read reuse and queue_us
+  for time waiting on the HID worker (including a probe already in progress).
+  The set call includes command construction and any reply request.
+  Exclude errors and already_target cases when measuring actual writes.
+- Destination — cursor, ack_send and landing_to_first_motion. The last value
+  includes time waiting for the user to move. It measures observed nonzero
+  motion within ten seconds, not USB enumeration or proof of physical input.
+
+Do not subtract cross-machine wall clocks or add overlapping durations. No
+automatic retry is sent for an uncertain hardware write.
+
+## Windows remote desktop transitions
+
+With a paired Windows host, compare the saved display ID and the current
+screen list before and after RDP connection, resize and disconnect. A sole
+screen can be used temporarily when hardware identity is missing. Verify
+that the saved physical binding survives. An explicit hardware mismatch or
+ambiguous multi-screen selection must not be guessed.
+
+When the desktop is inaccessible, check that the USB owner can still use
+Switch USB with a fresh authenticated peer and no pending or uncertain
+transfer. Unlock at the console and check that edge handoff resumes without
+editing layout. Compare session, display, desktop_blocked and manual events
+in the logs. Check both directions and repeat after sleep.
+
+## Windows lock-screen USB handoff
+
+With the Mac owning USB and both agents paired, lock Windows or disconnect
+RDP. Cross the shared edge from the Mac. The Windows agent should acknowledge
+the request without placing the cursor or displaying an overlay. Check for
+the matching handoff ID and usb-only event, then verify the physical keyboard
+works on the lock screen. Unlock locally, return to the Mac and check normal
+cursor alignment on the next crossing. Repeat with edge switching paused
+on either host and verify no automatic USB transfer occurs.

@@ -72,11 +72,8 @@ impl Shortcut {
 #[serde(deny_unknown_fields)]
 pub struct GuiSettings {
     pub schema_version: u32,
-    #[serde(default)]
     pub layout_revision: (u64, u8),
-    #[serde(default)]
     pub display_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_key: Option<String>,
     pub local_position: Option<PicturePosition>,
     pub edge_enabled: bool,

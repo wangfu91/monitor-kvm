@@ -406,7 +406,6 @@ struct AgentState {
     remote_preview_id: Option<Uuid>,
     remote_preview_fraction: Option<f64>,
     preview_active: bool,
-    sequence: u64,
     started_at: Instant,
     last_peer_heartbeat: Option<Instant>,
     last_connection_attempt: Instant,
@@ -526,7 +525,6 @@ fn run_agent_inner(
         remote_preview_id: None,
         remote_preview_fraction: None,
         preview_active: false,
-        sequence: 0,
         started_at: Instant::now(),
         last_peer_heartbeat: None,
         last_connection_attempt: Instant::now() - CONNECTION_RETRY,
@@ -1227,7 +1225,7 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
     // Drain incoming work before generating a heartbeat. A Prepared response
     // queued by the handler goes straight back out in this same iteration.
     for _ in 0..16 {
-        match state.secure.as_mut().expect("connected").receive() {
+        match state.secure.as_ref().expect("connected").replies.try_recv() {
             Ok(reply) => handle_peer_message(state, reply?)?,
             Err(mpsc::TryRecvError::Empty) => break,
             Err(_) => {
@@ -1237,26 +1235,20 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
             }
         }
     }
-    if state.outbox.is_empty() && state.last_peer_tick.elapsed() < PEER_TICK {
-        return Ok(());
-    }
     if state.outbox.is_empty() {
+        if state.last_peer_tick.elapsed() < PEER_TICK {
+            return Ok(());
+        }
         state.last_peer_tick = Instant::now();
+        state.outbox.push_back(AgentMessage::Heartbeat {
+            ready: local_ready(state),
+            position: state.settings.local_position,
+            revision: state.settings.layout_revision,
+            modifier: state.settings.handoff_modifier,
+        });
     }
-    state.sequence = state.sequence.wrapping_add(1);
-    let outgoing = state.outbox.pop_front().unwrap_or(AgentMessage::Heartbeat {
-        ready: local_ready(state),
-        position: state.settings.local_position,
-        revision: state.settings.layout_revision,
-        modifier: state.settings.handoff_modifier,
-        sequence: state.sequence,
-    });
-    let secure = state
-        .secure
-        .as_mut()
-        .ok_or_else(|| crate::error::AppError::Transport("peer session is not connected".into()))?;
-    let mut next = Some(outgoing);
-    while let Some(msg) = next {
+    let secure = state.secure.as_ref().expect("connected");
+    while let Some(msg) = state.outbox.pop_front() {
         if let AgentMessage::PrepareHandoff { handoff_id, .. } = &msg
             && let Some(start) = state.pending_since
         {
@@ -1265,8 +1257,10 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
                 start.elapsed().as_micros()
             ));
         }
-        secure.enqueue(msg)?;
-        next = state.outbox.pop_front();
+        secure
+            .send
+            .try_send(msg)
+            .map_err(|_| crate::error::AppError::Transport("peer writer unavailable".into()))?;
     }
     Ok(())
 }
@@ -1278,7 +1272,6 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             position,
             revision,
             modifier,
-            ..
         } => {
             state.peer_ready = ready;
             state.last_peer_heartbeat = Some(Instant::now());

@@ -618,6 +618,14 @@ impl Render for AppView {
         ));
         match self.page {
             Page::Handoff => {
+                let (hint, color) = match &snapshot.handoff_notice {
+                    Some(notice) => (notice.clone(), WARNING),
+                    None => (
+                        "Drag the other computer onto a local screen’s edge to connect them."
+                            .into(),
+                        MUTED,
+                    ),
+                };
                 body = body
                     .child(self.layout(
                         &snapshot,
@@ -625,9 +633,7 @@ impl Render for AppView {
                         (f32::from(window.viewport_size().height) - 290.).clamp(250., 440.),
                         cx,
                     ))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(
-                        "Drag the other computer onto a local screen’s edge to connect them.",
-                    ))
+                    .child(div().text_xs().text_color(rgb(color)).child(hint))
                     .child(self.setup_controls(&snapshot, cx))
                     .child(
                         div()

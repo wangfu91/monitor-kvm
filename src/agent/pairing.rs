@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::PlatformKind;
 
-pub const AGENT_PROTOCOL_VERSION: u32 = 3;
+pub const AGENT_PROTOCOL_VERSION: u32 = 4;
 pub const DUALUP_PROFILE_ID: &str = "lg-dualup-28mq780";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

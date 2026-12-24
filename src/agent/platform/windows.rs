@@ -119,6 +119,22 @@ fn active_display_paths(info: &MONITORINFOEXW) -> Result<Vec<(String, Option<Str
     Ok(paths)
 }
 
+pub(crate) fn display_key(info: &MONITORINFOEXW) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let paths = active_display_paths(info).ok()?;
+    let [(path, _)] = paths.as_slice() else {
+        return None;
+    };
+    let fields = parse_edid_fields(&read_edid(path).ok()?).ok()?;
+    if fields.numeric_serial.is_none() && fields.text_serial.is_none() {
+        return None;
+    }
+    Some(hex::encode(Sha256::digest(format!(
+        "{}:{}:{:?}:{:?}",
+        fields.manufacturer, fields.product_code, fields.numeric_serial, fields.text_serial
+    ))))
+}
+
 fn registry_path_from_interface_path(interface_path: &str) -> Option<String> {
     let path = interface_path.strip_prefix(r"\\?\")?;
     let mut parts = path.split('#');

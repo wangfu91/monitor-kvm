@@ -165,9 +165,15 @@ impl PlatformTransport for LgUsbTransport {
             })
             .collect();
         let (info, device_info) = select_one(matches, &format!("profile {}", profile.id))?;
-        let device = device_info
-            .open_device(&api)
-            .map_err(|error| map_hid_error("open LG monitor control interface", error))?;
+        let open_device = || device_info.open_device(&api);
+        // IOHIDDevice creation autoreleases HID elements. The polling thread
+        // has no AppKit event loop to drain them between probes.
+        #[cfg(target_os = "macos")]
+        let opened = objc::rc::autoreleasepool(open_device);
+        #[cfg(target_os = "windows")]
+        let opened = open_device();
+        let device =
+            opened.map_err(|error| map_hid_error("open LG monitor control interface", error))?;
         Ok((info, Box::new(LgUsbDevice { device })))
     }
 
@@ -194,6 +200,47 @@ impl PlatformTransport for LgUsbTransport {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    // Run alone with --ignored --nocapture on a Mac connected to the LG.
+    // Keep the thread alive across both samples: exiting drains its pool.
+    #[test]
+    #[ignore = "requires LG USB control interface and macOS heap inspection"]
+    fn repeated_opens_release_hid_elements() {
+        fn element_count() -> usize {
+            let output = std::process::Command::new("/usr/bin/heap")
+                .arg(std::process::id().to_string())
+                .output()
+                .unwrap();
+            let report = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && report.contains("CLASS_NAME"),
+                "heap inspection failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            report
+                .lines()
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let count = fields.next()?;
+                    matches!(fields.nth(2)?, "HIDLibElement" | "HIDElement")
+                        .then(|| count.parse::<usize>().unwrap())
+                })
+                .sum()
+        }
+
+        let profiles = crate::profile::built_in_profiles().unwrap();
+        let profile = crate::profile::select(&profiles, None).unwrap();
+        let selector = DeviceSelector::default();
+        let open_once = || drop(LgUsbTransport.open(profile, &selector).unwrap());
+        open_once();
+        let before = element_count();
+        for _ in 0..300 {
+            open_once();
+        }
+        let after = element_count();
+        eprintln!("HID elements before and after 300 opens: {before} -> {after}");
+        assert!(after <= before, "HID elements accumulated across opens");
+    }
 
     #[test]
     fn recognizes_iokit_not_responding_as_expected_set_disconnect() {

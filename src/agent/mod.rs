@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #[cfg(feature = "gui")]
+mod diagnostics;
+#[cfg(feature = "gui")]
 pub mod discovery;
 #[cfg(all(feature = "gui", any(target_os = "macos", target_os = "windows")))]
 pub(crate) mod displays;
@@ -18,6 +20,8 @@ pub mod platform;
 pub mod platform_input;
 #[cfg(feature = "gui")]
 pub mod readiness;
+#[cfg(feature = "gui")]
+mod recovery;
 #[cfg(feature = "gui")]
 pub mod runtime;
 pub mod settings;

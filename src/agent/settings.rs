@@ -76,6 +76,8 @@ pub struct GuiSettings {
     pub layout_revision: (u64, u8),
     #[serde(default)]
     pub display_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_key: Option<String>,
     pub local_position: Option<PicturePosition>,
     pub edge_enabled: bool,
     pub edge_paused: bool,
@@ -89,6 +91,7 @@ impl Default for GuiSettings {
         Self {
             schema_version: GUI_SETTINGS_SCHEMA_VERSION,
             display_id: None,
+            display_key: None,
             layout_revision: (0, 0),
             local_position: None,
             edge_enabled: true,

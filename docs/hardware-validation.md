@@ -98,3 +98,20 @@ The following behavior was verified on the Windows PC:
 ## Scope
 
 The Linux results above describe the earlier CLI. The current GUI targets macOS and Windows on this DualUp model. Sleep/wake, hot-plug churn and long-running reliability require further hardware testing.
+
+## Wake recovery acceptance
+
+With the physical console active, confirm the selected seam on each host. Record
+the time and USB owner. Sleep Windows with each host owning USB in turn. After
+wake, wait for the peer heartbeat and USB probe, then push through the shared
+edge and back without editing the layout. Repeat with a delayed network link,
+a display reconnect and a cancelled transfer. Holding pressure after landing
+must not bounce the cursor back. A later deliberate push should work.
+
+Both agents write handoff.log and handoff.log.1 next to gui.toml (1 MiB each,
+best effort). Timestamps are Unix milliseconds. Compare topology, connected,
+peer/local readiness, USB ownership, guard, edge and prepare/result events on
+both hosts around the failure. USB false on the non-owner is expected. Raw
+cursor coordinates, keystrokes, pairing codes and display serials are omitted.
+When the saved hardware identity cannot be matched uniquely, reselect the
+screen explicitly. Displays without a usable serial retain OS ID matching.

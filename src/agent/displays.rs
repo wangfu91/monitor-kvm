@@ -5,6 +5,7 @@ use crate::error::{AppError, Result};
 
 pub(crate) struct Display {
     pub(crate) id: String,
+    pub(crate) key: Option<String>,
     pub(crate) bounds: LogicalBounds,
 }
 
@@ -20,6 +21,18 @@ pub(crate) fn displays() -> Result<Vec<Display>> {
             let bounds = CGDisplay::new(id).bounds();
             Display {
                 id: id.to_string(),
+                key: {
+                    use sha2::{Digest, Sha256};
+                    let d = CGDisplay::new(id);
+                    (d.serial_number() != 0).then(|| {
+                        hex::encode(Sha256::digest(format!(
+                            "{}:{}:{}",
+                            d.vendor_number(),
+                            d.model_number(),
+                            d.serial_number()
+                        )))
+                    })
+                },
                 bounds: LogicalBounds {
                     x: bounds.origin.x,
                     y: bounds.origin.y,
@@ -62,6 +75,7 @@ pub(crate) fn displays() -> Result<Vec<Display>> {
         let name = String::from_utf16_lossy(&info.szDevice[..end]);
         let rect = info.monitorInfo.rcMonitor;
         displays.push(Display {
+            key: super::platform::windows::display_key(&info),
             id: name.trim_start_matches(r"\\.\").into(),
             bounds: LogicalBounds {
                 x: rect.left.into(),

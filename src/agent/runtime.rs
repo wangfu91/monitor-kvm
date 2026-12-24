@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::{
+    diagnostics::event,
+    recovery::{ReceiveGuard, adopt_layout, resolve_display},
+};
 use uuid::Uuid;
 
 use crate::{core, error::Result, profile};
@@ -257,10 +261,127 @@ struct DiscoveredPeer {
     addresses: Vec<IpAddr>,
 }
 
+// A single outstanding exchange preserves the lockstep wire protocol. Dropping
+// the receiver on disconnect also discards late replies from the old session.
+struct PeerIo {
+    send: Sender<AgentMessage>,
+    replies: Receiver<Result<AgentMessage>>,
+    pending: Option<Instant>,
+}
+impl PeerIo {
+    fn start(mut transport: SecureTransport<TcpStream>) -> Self {
+        let (send, requests) = mpsc::channel::<AgentMessage>();
+        let (responses, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for outgoing in requests {
+                let result = transport.send(&outgoing).and_then(|_| transport.receive());
+                let failed = result.is_err();
+                if responses.send(result).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        Self {
+            send,
+            replies,
+            pending: None,
+        }
+    }
+}
+
+static USB_LOCK: Mutex<()> = Mutex::new(());
+struct Probe {
+    request: Sender<Instant>,
+    result: Receiver<(Instant, Option<String>)>,
+}
+impl Probe {
+    fn start() -> Self {
+        let (request, requests) = mpsc::channel();
+        let (results, result) = mpsc::channel();
+        thread::spawn(move || {
+            for at in requests {
+                let target = {
+                    let _lock = USB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                    read_kvm().ok()
+                };
+                if results.send((at, target)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { request, result }
+    }
+}
+
+fn refresh_screens(state: &mut AgentState) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let displays = super::displays::displays().unwrap_or_default();
+        let keys = displays
+            .iter()
+            .map(|d| (d.id.clone(), d.key.clone()))
+            .collect::<Vec<_>>();
+        let screens = displays
+            .into_iter()
+            .map(|d| (d.id, d.bounds))
+            .collect::<Vec<_>>();
+        if state.screens == screens && state.keys == keys {
+            return;
+        }
+        state.screens = screens;
+        state.keys = keys;
+        if state.outgoing_handoff_id.is_some() || state.remote_preview_id.is_some() {
+            disconnect(state);
+        } else {
+            reset_handoff(state);
+        }
+        if let Some(id) = state.settings.display_id.as_deref()
+            && let Some(found) =
+                resolve_display(id, state.settings.display_key.as_deref(), &state.keys)
+        {
+            let key = unique_key(&state.keys, found);
+            if key.is_some() && (id != found || state.settings.display_key.is_none()) {
+                state.settings.display_id = Some(found.to_owned());
+                state.settings.display_key = key;
+                if settings::save(&state.settings, &state.settings_path).is_err() {
+                    event("display binding save failed")
+                } else {
+                    event("display identity bound")
+                }
+            }
+        }
+        event(format_args!(
+            "topology screens={} selected={} position={:?} revision={:?}",
+            state.screens.len(),
+            active_screen(state).is_some(),
+            state.settings.local_position,
+            state.settings.layout_revision
+        ));
+    }
+}
+fn unique_key(keys: &[(String, Option<String>)], id: &str) -> Option<String> {
+    let key = keys.iter().find(|(name, _)| name == id)?.1.as_deref()?;
+    resolve_display(id, Some(key), keys).map(|_| key.to_owned())
+}
+fn disconnect(state: &mut AgentState) {
+    if state.peer_connected {
+        event("peer disconnected")
+    }
+    state.secure = None;
+    state.peer_connected = false;
+    state.peer_ready = SwitchReadiness::Unavailable;
+    state.peer_position = None;
+    state.last_peer_heartbeat = None;
+    reset_handoff(state);
+}
+
 struct AgentState {
     screens: Vec<(String, LogicalBounds)>,
     refreshed: Instant,
-    received_at_edge: bool,
+    guard: ReceiveGuard,
+    keys: Vec<(String, Option<String>)>,
+    pending_since: Option<Instant>,
+    last_switch: Instant,
     last_edge_trace: Option<Instant>,
     pairing: Option<(String, Instant)>,
     platform: PlatformKind,
@@ -284,7 +405,7 @@ struct AgentState {
     peer_position: Option<PicturePosition>,
     peer_key_matches: bool,
     last_action: Option<String>,
-    secure: Option<SecureTransport<TcpStream>>,
+    secure: Option<PeerIo>,
     outbox: VecDeque<AgentMessage>,
     handoff: Option<HandoffMachine>,
     outgoing_handoff_id: Option<Uuid>,
@@ -318,6 +439,8 @@ fn run_agent_inner(
     platform_kind: PlatformKind,
 ) -> Result<()> {
     let (settings, settings_path) = settings::load()?;
+    super::diagnostics::start(&settings_path);
+    event(format_args!("start {platform_kind:?} wake-recovery v1"));
     let startup_error = if settings.local_position.is_some() {
         startup::set_enabled(settings.launch_at_login)
             .err()
@@ -366,7 +489,10 @@ fn run_agent_inner(
     let mut state = AgentState {
         screens: vec![],
         refreshed: Instant::now() - Duration::from_secs(2),
-        received_at_edge: false,
+        guard: ReceiveGuard::default(),
+        keys: vec![],
+        pending_since: None,
+        last_switch: Instant::now(),
         last_edge_trace: None,
         pairing: None,
         platform: platform_kind,
@@ -405,25 +531,69 @@ fn run_agent_inner(
         last_peer_tick: Instant::now() - PEER_TICK,
     };
 
+    let probe = Probe::start();
+    let mut probing = false;
+    let mut last_loop = std::time::SystemTime::now();
+    let mut previous = None;
     publish(snapshot, &state);
     loop {
+        let now = std::time::SystemTime::now();
+        if now
+            .duration_since(last_loop)
+            .is_ok_and(|gap| gap >= PEER_HEALTH_TIMEOUT)
+        {
+            event("resume or long scheduling gap");
+            disconnect(&mut state);
+            state.kvm_available = false;
+            state.last_switch = Instant::now();
+            state.refreshed = Instant::now() - Duration::from_secs(2);
+        }
+        last_loop = now;
+        if state
+            .pending_since
+            .is_some_and(|at| at.elapsed() > PEER_HEALTH_TIMEOUT)
+        {
+            event("handoff timeout");
+            disconnect(&mut state);
+        }
+        if let Ok((at, target)) = probe.result.try_recv() {
+            probing = false;
+            if at >= state.last_switch {
+                state.kvm_available = target.as_deref() == Some(usb_target(state.platform));
+                if state.uncertain && target.is_some() {
+                    event("usb ownership verified after uncertain write");
+                    state.uncertain = false;
+                    reset_handoff(&mut state);
+                    state.guard.arm(Instant::now());
+                }
+                state.kvm_target = target;
+            }
+        }
+
         if let Some(events) = &discovery_rx {
             drain_discovery(events, &mut state);
         }
         if state.refreshed.elapsed() >= Duration::from_secs(1) {
             state.refreshed = Instant::now();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            {
-                state.screens = super::displays::displays()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|d| (d.id, d.bounds))
-                    .collect();
+            refresh_screens(&mut state);
+            if !probing {
+                probing = probe.request.send(Instant::now()).is_ok();
             }
-            let (available, target, _) = probe_kvm();
-            state.kvm_available =
-                available && target.as_deref() == Some(usb_target(state.platform));
-            state.kvm_target = target;
+        }
+        let status = (
+            state.peer_connected,
+            peer_readiness(&state),
+            local_ready(&state),
+            state.kvm_available,
+            state.uncertain,
+            state.guard.active(),
+        );
+        if previous != Some(status) {
+            event(format_args!(
+                "connected={} peer={:?} local={:?} usb={} uncertain={} guard={}",
+                status.0, status.1, status.2, status.3, status.4, status.5
+            ));
+            previous = Some(status);
         }
         drain_input(&mut state);
         let mut shutdown = false;
@@ -537,28 +707,33 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
         && state
             .last_edge_trace
             .is_none_or(|t| t.elapsed() > Duration::from_secs(1))
-        && std::env::var_os("MONITOR_KVM_TRACE_EDGE").is_some()
     {
         state.last_edge_trace = Some(Instant::now());
-        eprintln!(
-            "Edge sample distance={distance_from_shared_edge} age_ms={} inside={inside_display} modifier={} receive_guard={} usb={} connected={} peer_ready={} local_ready={:?} paused={}",
+        event(format_args!(
+            "edge age_ms={} inside={} modifier={} escape={} guard={} usb={} connected={} peer={:?} local={:?} pending={} corner={} enabled={}",
             motion.observed_at.elapsed().as_millis(),
+            inside_display,
             motion.modifier_pressed,
-            state.received_at_edge,
+            motion.escape_pressed,
+            state.guard.active(),
             state.kvm_available,
             state.peer_connected,
-            peer_readiness(state).allows_manual(),
+            peer_readiness(state),
             local_ready(state),
-            state.settings.edge_paused
-        );
+            state.outgoing_handoff_id.is_some(),
+            along < 1.0 || along >= span - 1.0,
+            state.settings.edge_enabled
+        ));
     }
-    if motion.observed_at.elapsed() > Duration::from_millis(300) {
-        return;
-    }
-    if state.received_at_edge {
-        if inside_display && distance_from_shared_edge > 16.0 {
-            state.received_at_edge = false;
-        }
+    let fresh = motion.observed_at.elapsed() <= Duration::from_millis(300);
+    if state.guard.blocks(
+        motion.observed_at,
+        inside_display,
+        distance_from_shared_edge,
+        outward_delta > 0.,
+        fresh,
+    ) || !fresh
+    {
         return;
     }
     let corner_safe = along >= 1.0 && along < span - 1.0;
@@ -600,6 +775,7 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
         }
         HandoffAction::HidePreview => {
             if let Some(handoff_id) = state.outgoing_handoff_id.take() {
+                state.pending_since = None;
                 state.outbox.retain(|message| {
                     !matches!(message, AgentMessage::Preview { handoff_id: queued, .. } if *queued == handoff_id)
                 });
@@ -611,7 +787,8 @@ fn handle_pointer_motion(state: &mut AgentState, motion: PointerMotion) {
             state.preview_active = false;
         }
         HandoffAction::CommitRequested { edge_fraction } => {
-            eprintln!("Edge handoff requested: {direction:?}");
+            event(format_args!("prepare {direction:?}"));
+            state.pending_since = Some(Instant::now());
             state.local_preview_fraction = Some(edge_fraction);
             let handoff_id = *state.outgoing_handoff_id.get_or_insert_with(Uuid::new_v4);
             {
@@ -652,6 +829,7 @@ fn queue_preview(
 
 fn active_screen(state: &AgentState) -> Option<&(String, LogicalBounds)> {
     if let Some(id) = &state.settings.display_id {
+        let id = resolve_display(id, state.settings.display_key.as_deref(), &state.keys)?;
         return state.screens.iter().find(|(name, _)| name == id);
     }
     let position = state.settings.local_position?;
@@ -723,7 +901,12 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
 
         AgentCommand::ArrangeDisplay(id, position) => {
             let first_layout = state.settings.local_position.is_none();
+            state.settings.display_key = unique_key(&state.keys, &id);
             state.settings.display_id = Some(id);
+            event(format_args!(
+                "layout local {position:?} {:?}",
+                state.settings.layout_revision
+            ));
             state.settings.local_position = Some(position);
             settings::save(&state.settings, &state.settings_path)?;
             state.handoff = Some(HandoffMachine::new(position, GestureConfig::default()));
@@ -809,21 +992,13 @@ fn choose_peer(state: &mut AgentState) {
     match selected {
         Ok(peer) => {
             if state.peer.as_ref().map(|old| old.instance_id) != Some(peer.instance_id) {
-                state.secure = None;
-                state.peer_connected = false;
-                state.peer_ready = SwitchReadiness::Unavailable;
-                state.peer_position = None;
-                reset_handoff(state);
+                disconnect(state);
             }
             state.peer = Some(peer);
         }
         Err(CandidateError::NotFound | CandidateError::Ambiguous) => {
             state.peer = None;
-            state.secure = None;
-            state.peer_connected = false;
-            state.peer_ready = SwitchReadiness::Unavailable;
-            state.peer_position = None;
-            reset_handoff(state);
+            disconnect(state);
         }
     }
 }
@@ -837,15 +1012,15 @@ fn maintain_connection(listener: &TcpListener, state: &mut AgentState) {
         }
     }
 
-    if state.secure.is_some() && state.last_peer_tick.elapsed() >= PEER_TICK {
-        state.last_peer_tick = Instant::now();
+    if state.secure.is_some() {
         let result = exchange_peer_message(state);
         if let Err(error) = result {
             state.network_error = Some(error.to_string());
-            state.secure = None;
-            state.peer_connected = false;
-            state.peer_ready = SwitchReadiness::Unavailable;
-            reset_handoff(state);
+            event(match error {
+                crate::error::AppError::Protocol(_) => "exchange failed: protocol",
+                _ => "exchange failed: transport",
+            });
+            disconnect(state);
         }
     }
 }
@@ -938,7 +1113,9 @@ fn establish_connection(listener: &TcpListener, state: &mut AgentState) -> Resul
     state.peer_key_matches = true;
     state.peer_connected = true;
     state.network_error = None;
-    state.secure = Some(secure);
+    state.secure = Some(PeerIo::start(secure));
+    state.last_peer_heartbeat = None;
+    event("peer connected");
     state.last_peer_tick = Instant::now() - PEER_TICK;
     Ok(())
 }
@@ -959,6 +1136,30 @@ fn connect_any(addresses: &[IpAddr], port: u16) -> Result<TcpStream> {
 }
 
 fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
+    let io = state.secure.as_mut().expect("connected");
+    if let Some(sent) = io.pending {
+        if sent.elapsed() > PEER_HEALTH_TIMEOUT {
+            return Err(crate::error::AppError::Transport(
+                "peer exchange expired".into(),
+            ));
+        }
+        match io.replies.try_recv() {
+            Ok(reply) => {
+                io.pending = None;
+                return handle_peer_message(state, reply?);
+            }
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(_) => {
+                return Err(crate::error::AppError::Transport(
+                    "peer worker stopped".into(),
+                ));
+            }
+        }
+    }
+    if state.last_peer_tick.elapsed() < PEER_TICK {
+        return Ok(());
+    }
+    state.last_peer_tick = Instant::now();
     state.sequence = state.sequence.wrapping_add(1);
     let outgoing = state.outbox.pop_front().unwrap_or(AgentMessage::Heartbeat {
         ready: local_ready(state),
@@ -971,9 +1172,12 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
         .secure
         .as_mut()
         .ok_or_else(|| crate::error::AppError::Transport("peer session is not connected".into()))?;
-    secure.send(&outgoing)?;
-    let incoming = secure.receive()?;
-    handle_peer_message(state, incoming)
+    secure
+        .send
+        .send(outgoing)
+        .map_err(|_| crate::error::AppError::Transport("peer worker stopped".into()))?;
+    secure.pending = Some(Instant::now());
+    Ok(())
 }
 
 fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<()> {
@@ -988,11 +1192,22 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             state.peer_ready = ready;
             state.last_peer_heartbeat = Some(Instant::now());
             state.peer_position = position;
-            if revision > state.settings.layout_revision
-                || (revision == (0, 0)
-                    && state.settings.local_position.is_none()
-                    && position.is_some())
+            if position.map(PicturePosition::opposite) != state.settings.local_position
+                || revision != state.settings.layout_revision
+                || modifier != state.settings.handoff_modifier
             {
+                state.peer_ready = SwitchReadiness::Unavailable;
+            }
+            if adopt_layout(
+                (
+                    state.settings.layout_revision,
+                    state.settings.local_position,
+                    state.settings.handoff_modifier,
+                ),
+                (revision, position, modifier),
+                state.platform == PlatformKind::Windows,
+            ) {
+                event(format_args!("layout sync {revision:?} peer={position:?}"));
                 reset_handoff(state);
                 let first_layout = state.settings.local_position.is_none() && position.is_some();
                 state.settings.layout_revision = revision;
@@ -1046,7 +1261,9 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                 )
             })?;
             place_cursor(display, position, edge_fraction, 8.0)?;
-            state.received_at_edge = true;
+            state.guard.arm(Instant::now());
+            state.pending_since = Some(Instant::now());
+            event("cursor prepared");
             state.remote_preview_id = Some(handoff_id);
             state.remote_preview_fraction = Some(edge_fraction);
             state.preview_active = true;
@@ -1063,7 +1280,18 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             if let Some(machine) = state.handoff.as_mut() {
                 machine.mark_switching();
             }
-            eprintln!("Peer confirmed cursor placement");
+            if state
+                .pending_since
+                .is_none_or(|at| at.elapsed() > CONNECTION_TIMEOUT)
+                || !state.kvm_available
+                || local_ready(state) != SwitchReadiness::ManualAndEdge
+                || peer_readiness(state) != SwitchReadiness::ManualAndEdge
+            {
+                event("prepared expired or unavailable");
+                return Err(crate::error::AppError::Protocol("handoff expired".into()));
+            }
+            state.pending_since = None;
+            event("peer prepared");
             let result = perform_switch_to_peer(state);
             let changed = result.as_ref().is_ok_and(|outcome| outcome.changed);
             let uncertain = matches!(
@@ -1071,7 +1299,10 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
                 Err(crate::error::AppError::SwitchIndeterminate { .. })
             );
             let error = result.err().map(|err| err.to_string());
-            eprintln!("USB handoff changed={changed}, uncertain={uncertain}, error={error:?}");
+            event(format_args!(
+                "usb changed={changed} uncertain={uncertain} error={}",
+                error.is_some()
+            ));
             state.outbox.push_back(AgentMessage::SwitchResult {
                 handoff_id,
                 changed,
@@ -1104,7 +1335,17 @@ fn handle_peer_message(state: &mut AgentState, message: AgentMessage) -> Result<
             state.remote_preview_id = None;
             state.remote_preview_fraction = None;
             state.preview_active = false;
+            state.pending_since = None;
             state.uncertain = uncertain;
+            state.last_switch = Instant::now();
+            state.kvm_available = false;
+            state.refreshed = Instant::now() - Duration::from_secs(2);
+            if !changed && error.is_some() {
+                state.guard = ReceiveGuard::default()
+            }
+            event(format_args!(
+                "result changed={changed} uncertain={uncertain}"
+            ));
             state.last_action = Some(error.unwrap_or_else(|| {
                 if changed {
                     "Pointer handoff completed".into()
@@ -1131,7 +1372,10 @@ fn perform_switch_to_peer(state: &mut AgentState) -> Result<core::SwitchOutcome>
             "paired computer disappeared".into(),
         ));
     };
-    match guarded_switch(usb_target(peer.platform)) {
+    let result = guarded_switch(usb_target(peer.platform));
+    state.last_switch = Instant::now();
+    state.kvm_available = false;
+    match result {
         Ok(outcome) => {
             state.kvm_target = Some(outcome.target.clone());
             state.last_action = Some(if outcome.changed {
@@ -1168,6 +1412,7 @@ fn validate_destination_handoff(state: &AgentState, direction: HandoffDirection)
         }
     };
     if direction != expected {
+        event("direction mismatch");
         return Err(crate::error::AppError::Protocol(
             "handoff direction does not match the shared-edge layout".into(),
         ));
@@ -1187,6 +1432,8 @@ fn peer_readiness(state: &AgentState) -> SwitchReadiness {
 }
 
 fn reset_handoff(state: &mut AgentState) {
+    state.pending_since = None;
+    state.guard = ReceiveGuard::default();
     if let Some(machine) = state.handoff.as_mut() {
         machine.reset();
     }
@@ -1232,6 +1479,7 @@ fn open_control(profile: &profile::MonitorProfile) -> Result<Box<dyn core::KvmDe
 }
 
 fn guarded_switch(target: &str) -> Result<core::SwitchOutcome> {
+    let _lock = USB_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let profiles = profile::built_in_profiles()?;
     let selected = profile::select(&profiles, None)?;
     let mut handle = open_control(selected)?;
@@ -1240,7 +1488,9 @@ fn guarded_switch(target: &str) -> Result<core::SwitchOutcome> {
 
 fn local_ready(state: &AgentState) -> SwitchReadiness {
     SwitchReadiness::new(
-        active_screen(state).is_some() && state.input.is_some() && !state.uncertain,
+        active_screen(state).is_some()
+            && state.input.as_ref().is_some_and(InputService::is_running)
+            && !state.uncertain,
         state.settings.edge_paused,
     )
 }
@@ -1269,11 +1519,12 @@ fn publish(snapshot: &Arc<Mutex<AgentSnapshot>>, state: &AgentState) {
         })
     });
     let inputs = ReadinessInputs {
-        permission_granted: state.input.is_some(),
+        permission_granted: state.input.as_ref().is_some_and(InputService::is_running),
         has_local_screen: !state.screens.is_empty(),
         peer_count: compatible_peer_count,
         peer_connected: state.peer_connected,
-        layout_configured: state.settings.local_position.is_some(),
+        layout_configured: state.settings.local_position.is_some()
+            && active_screen(state).is_some(),
         peer_key_matches: state.peer_key_matches,
         can_control_usb: state.kvm_available,
         switch_outcome_uncertain: state.uncertain,
@@ -1414,6 +1665,63 @@ fn lock_snapshot(snapshot: &Arc<Mutex<AgentSnapshot>>) -> std::sync::MutexGuard<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_worker_exchanges_ordered_messages_and_reports_disconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mac = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(PEER_HEALTH_TIMEOUT)).unwrap();
+            let key = StaticKeypair::generate().unwrap();
+            let mut transport = respond(
+                stream,
+                &key,
+                &PeerHello::new(key.instance_id(), PlatformKind::Macos),
+            )
+            .unwrap();
+            for _ in 0..3 {
+                let msg = transport.receive().unwrap();
+                transport.send(&msg).unwrap();
+            }
+        });
+        let key = StaticKeypair::generate().unwrap();
+        let stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(PEER_HEALTH_TIMEOUT)).unwrap();
+        let io = PeerIo::start(
+            initiate(
+                stream,
+                &key,
+                &PeerHello::new(key.instance_id(), PlatformKind::Windows),
+            )
+            .unwrap(),
+        );
+        for _ in 0..3 {
+            let msg = AgentMessage::Prepared {
+                handoff_id: Uuid::new_v4(),
+            };
+            io.send.send(msg.clone()).unwrap();
+            assert_eq!(
+                io.replies
+                    .recv_timeout(PEER_HEALTH_TIMEOUT)
+                    .unwrap()
+                    .unwrap(),
+                msg
+            );
+        }
+        mac.join().unwrap();
+        io.send
+            .send(AgentMessage::Prepared {
+                handoff_id: Uuid::nil(),
+            })
+            .unwrap();
+        assert!(
+            io.replies
+                .recv_timeout(PEER_HEALTH_TIMEOUT)
+                .unwrap()
+                .is_err()
+        );
+    }
 
     #[test]
     fn fixed_usb_wiring_never_depends_on_picture_position() {

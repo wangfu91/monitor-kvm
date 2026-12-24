@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::settings::{HandoffModifier, PicturePosition};
+use super::settings::{GuiSettings, HandoffModifier, PicturePosition};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -83,9 +83,68 @@ pub(super) fn resolve_display<'a>(
     matches.next().is_none().then_some(found)
 }
 
+// Explicit virtual display IDs belong to this RDP connection only. Shared
+// orientation still uses the normal persisted layout revision.
+#[derive(Default)]
+pub(super) struct RemoteSession {
+    pub active: bool,
+    selected: Option<String>,
+}
+
+impl RemoteSession {
+    pub fn refresh(&mut self, remote: bool, keys: &[(String, Option<String>)]) {
+        self.active = remote;
+        if !remote
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|id| !keys.iter().any(|(name, _)| name == id))
+        {
+            self.selected = None;
+        }
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub fn arrange(
+        &mut self,
+        settings: &mut GuiSettings,
+        id: String,
+        keys: &[(String, Option<String>)],
+    ) {
+        if self.active {
+            self.selected = Some(id);
+        } else {
+            settings.display_key = unique_key(keys, &id);
+            settings.display_id = Some(id);
+        }
+    }
+
+    pub fn resolve<'a>(
+        &'a self,
+        settings: &GuiSettings,
+        keys: &'a [(String, Option<String>)],
+    ) -> Option<&'a str> {
+        self.selected().or_else(|| {
+            runtime_display(
+                settings.display_id.as_deref()?,
+                settings.display_key.as_deref(),
+                keys,
+            )
+        })
+    }
+}
+
+pub(super) fn unique_key(keys: &[(String, Option<String>)], id: &str) -> Option<String> {
+    let key = keys.iter().find(|(name, _)| name == id)?.1.as_deref()?;
+    resolve_display(id, Some(key), keys).map(|_| key.to_owned())
+}
+
 // OS numbering is session-local. Never persist a guessed match and never
 // override positive evidence that the sole monitor is a different device.
-pub(super) fn runtime_display<'a>(
+fn runtime_display<'a>(
     id: &str,
     key: Option<&str>,
     keys: &'a [(String, Option<String>)],
@@ -165,6 +224,50 @@ mod tests {
         );
         assert_eq!(runtime_display("DISPLAY1", None, &[]), None);
     }
+    #[test]
+    fn explicit_rdp_selection_overrides_then_restores_physical_binding() {
+        let mut settings = GuiSettings {
+            display_id: Some("DISPLAY1".into()),
+            display_key: Some("physical".into()),
+            ..Default::default()
+        };
+        let original = settings.clone();
+        let mut session = RemoteSession::default();
+        let mut virtuals = vec![("DISPLAY17".into(), None), ("DISPLAY18".into(), None)];
+        session.refresh(true, &virtuals);
+        assert_eq!(session.resolve(&settings, &virtuals), None);
+        session.arrange(&mut settings, "DISPLAY18".into(), &virtuals);
+        virtuals.reverse();
+        session.refresh(true, &virtuals);
+        assert_eq!(session.resolve(&settings, &virtuals), Some("DISPLAY18"));
+        assert_eq!(settings, original);
+        let console = vec![
+            ("DISPLAY18".into(), Some("other".into())),
+            ("DISPLAY1".into(), Some("physical".into())),
+        ];
+        session.refresh(false, &console);
+        assert_eq!(session.resolve(&settings, &console), Some("DISPLAY1"));
+        session.refresh(true, &virtuals);
+        assert_eq!(session.resolve(&settings, &virtuals), None);
+    }
+
+    #[test]
+    fn removed_virtual_screen_does_not_reappear_as_a_saved_preference() {
+        let mut settings = GuiSettings::default();
+        let mut session = RemoteSession::default();
+        let screens = vec![("A".into(), None), ("B".into(), None)];
+        session.refresh(true, &screens);
+        session.arrange(&mut settings, "B".into(), &screens);
+        assert_eq!(session.resolve(&settings, &screens), Some("B"));
+        session.refresh(true, &screens[..1]);
+        session.refresh(true, &screens);
+        assert_eq!(session.selected(), None);
+        assert_eq!(settings.display_id, None);
+        session.refresh(false, &screens);
+        session.arrange(&mut settings, "A".into(), &screens);
+        assert_eq!(settings.display_id.as_deref(), Some("A"));
+    }
+
     #[test]
     fn rebind_only_unique_match() {
         let mut keys = vec![("1".into(), Some("other".into()))];

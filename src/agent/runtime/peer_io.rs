@@ -3,7 +3,7 @@
 use crate::{
     agent::{
         diagnostics::event,
-        noise::{AgentMessage, SecureTransport},
+        noise::{AgentMessage, SecureTransport, SwitchReadiness},
     },
     error::Result,
 };
@@ -17,11 +17,47 @@ use std::{
     time::Instant,
 };
 
+// V3 rejects unknown fields in both Hello and Heartbeat, but treats sequence
+// as an opaque u64. Advertise support in its top bit and only send extended
+// readiness after seeing the same bit on this authenticated connection.
+const EXTENDED_READINESS: u64 = 1 << 63;
+
+#[derive(Default)]
+struct PeerFeatures {
+    extended_readiness: bool,
+}
+
+impl PeerFeatures {
+    fn observe(&mut self, message: &AgentMessage) {
+        if let AgentMessage::Heartbeat { sequence, .. } = message {
+            self.extended_readiness = sequence & EXTENDED_READINESS != 0;
+        }
+    }
+
+    fn encode(&self, message: &mut AgentMessage) {
+        if let AgentMessage::Heartbeat {
+            sequence, ready, ..
+        } = message
+        {
+            *sequence |= EXTENDED_READINESS;
+            if !self.extended_readiness
+                && matches!(
+                    ready,
+                    SwitchReadiness::DesktopUnavailable | SwitchReadiness::DisplayUnavailable
+                )
+            {
+                *ready = SwitchReadiness::ManualOnly;
+            }
+        }
+    }
+}
+
 // Read complete frames without holding the Noise session lock. Only the short
 // encrypt/write and decrypt operations serialize; an idle peer never blocks a push.
 pub(super) struct PeerIo {
-    pub(super) send: mpsc::SyncSender<AgentMessage>,
-    pub(super) replies: Receiver<Result<AgentMessage>>,
+    features: PeerFeatures,
+    send: mpsc::SyncSender<AgentMessage>,
+    replies: Receiver<Result<AgentMessage>>,
     socket: TcpStream,
 }
 impl Drop for PeerIo {
@@ -30,6 +66,23 @@ impl Drop for PeerIo {
     }
 }
 impl PeerIo {
+    pub(super) fn receive(
+        &mut self,
+    ) -> std::result::Result<Result<AgentMessage>, mpsc::TryRecvError> {
+        let reply = self.replies.try_recv()?;
+        if let Ok(message) = &reply {
+            self.features.observe(message);
+        }
+        Ok(reply)
+    }
+
+    pub(super) fn enqueue(&self, mut message: AgentMessage) -> Result<()> {
+        self.features.encode(&mut message);
+        self.send
+            .try_send(message)
+            .map_err(|_| crate::error::AppError::Transport("peer writer unavailable".into()))
+    }
+
     pub(super) fn start(transport: SecureTransport<TcpStream>) -> Result<Self> {
         let socket = transport.socket().try_clone().map_err(socket_error)?;
         socket.set_nodelay(true).map_err(socket_error)?;
@@ -81,6 +134,7 @@ impl PeerIo {
             }
         });
         Ok(Self {
+            features: PeerFeatures::default(),
             send,
             replies,
             socket,
@@ -102,6 +156,92 @@ mod tests {
     };
     use std::net::TcpListener;
     use uuid::Uuid;
+    fn heartbeat(ready: SwitchReadiness) -> AgentMessage {
+        AgentMessage::Heartbeat {
+            ready,
+            position: None,
+            revision: (1, 0),
+            modifier: crate::agent::settings::HandoffModifier::None,
+            sequence: 42,
+        }
+    }
+
+    #[test]
+    fn legacy_v3_can_decode_every_readiness_before_negotiation() {
+        use SwitchReadiness::*;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+        enum LegacyMessage {
+            Heartbeat {
+                ready: LegacyReady,
+                position: Option<crate::agent::settings::PicturePosition>,
+                revision: (u64, u8),
+                modifier: crate::agent::settings::HandoffModifier,
+                sequence: u64,
+            },
+        }
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        #[serde(rename_all = "kebab-case")]
+        enum LegacyReady {
+            Unavailable,
+            ManualOnly,
+            ManualAndEdge,
+        }
+
+        let mut peer = PeerFeatures::default();
+        for (state, expected) in [
+            (DesktopUnavailable, LegacyReady::ManualOnly),
+            (DisplayUnavailable, LegacyReady::ManualOnly),
+            (ManualOnly, LegacyReady::ManualOnly),
+            (ManualAndEdge, LegacyReady::ManualAndEdge),
+            (Unavailable, LegacyReady::Unavailable),
+        ] {
+            let mut message = heartbeat(state);
+            peer.encode(&mut message);
+            let LegacyMessage::Heartbeat {
+                ready,
+                position,
+                revision,
+                modifier,
+                sequence,
+            } = serde_json::from_slice(&serde_json::to_vec(&message).unwrap()).unwrap();
+            assert_eq!(ready, expected);
+            assert_eq!(
+                (position, revision, modifier, sequence),
+                (
+                    None,
+                    (1, 0),
+                    crate::agent::settings::HandoffModifier::None,
+                    EXTENDED_READINESS | 42
+                )
+            );
+            peer.observe(&heartbeat(ManualAndEdge));
+        }
+    }
+
+    #[test]
+    fn extended_readiness_requires_a_signal_on_each_connection() {
+        use SwitchReadiness::*;
+        for state in [DesktopUnavailable, DisplayUnavailable] {
+            let mut incoming = heartbeat(ManualAndEdge);
+            PeerFeatures::default().encode(&mut incoming);
+            let mut peer = PeerFeatures::default();
+            peer.observe(&incoming);
+            let mut message = heartbeat(state);
+            peer.encode(&mut message);
+            assert!(matches!(message,AgentMessage::Heartbeat{ready,..} if ready==state));
+            let mut next = heartbeat(state);
+            PeerFeatures::default().encode(&mut next);
+            assert!(matches!(
+                next,
+                AgentMessage::Heartbeat {
+                    ready: ManualOnly,
+                    ..
+                }
+            ));
+        }
+    }
+
     #[test]
     fn peer_can_push_before_first_local_send_and_receive_a_burst() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

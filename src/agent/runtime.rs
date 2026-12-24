@@ -18,7 +18,7 @@ use std::{
 
 use super::{
     diagnostics::event,
-    recovery::{ReceiveGuard, adopt_layout, resolve_display, runtime_display},
+    recovery::{ReceiveGuard, RemoteSession, adopt_layout, resolve_display, unique_key},
 };
 use uuid::Uuid;
 
@@ -275,8 +275,9 @@ fn refresh_screens(state: &mut AgentState) {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
         let (remote, blocked) = super::displays::session_state();
-        let session_changed = (remote, blocked) != (state.remote_session, state.desktop_blocked);
-        state.remote_session = remote;
+        let session_changed =
+            (remote, blocked) != (state.remote_session.active, state.desktop_blocked);
+
         state.desktop_blocked = blocked;
         let displays = super::displays::displays().unwrap_or_default();
         let keys = displays
@@ -302,6 +303,7 @@ fn refresh_screens(state: &mut AgentState) {
         if !session_changed && state.screens == screens && state.keys == keys {
             return;
         }
+        state.remote_session.refresh(remote, &keys);
         state.screens = screens;
         state.keys = keys;
         if state.outgoing_handoff_id.is_some() || state.remote_preview_id.is_some() {
@@ -309,7 +311,7 @@ fn refresh_screens(state: &mut AgentState) {
         } else {
             reset_handoff(state);
         }
-        if !state.remote_session
+        if !state.remote_session.active
             && !state.desktop_blocked
             && let Some(id) = state.settings.display_id.as_deref()
             && let Some(found) =
@@ -347,10 +349,6 @@ fn refresh_screens(state: &mut AgentState) {
         ));
     }
 }
-fn unique_key(keys: &[(String, Option<String>)], id: &str) -> Option<String> {
-    let key = keys.iter().find(|(name, _)| name == id)?.1.as_deref()?;
-    resolve_display(id, Some(key), keys).map(|_| key.to_owned())
-}
 fn disconnect(state: &mut AgentState) {
     if state.peer_connected {
         event("peer disconnected")
@@ -366,7 +364,7 @@ fn disconnect(state: &mut AgentState) {
 struct AgentState {
     usb: UsbWorker,
     last_input_retry: Instant,
-    remote_session: bool,
+    remote_session: RemoteSession,
     desktop_blocked: bool,
     screens: Vec<(String, LogicalBounds)>,
     refreshed: Instant,
@@ -485,7 +483,7 @@ fn run_agent_inner(
 
     let mut state = AgentState {
         last_input_retry: Instant::now(),
-        remote_session: false,
+        remote_session: RemoteSession::default(),
         desktop_blocked: false,
         screens: vec![],
         refreshed: Instant::now() - Duration::from_secs(2),
@@ -694,6 +692,15 @@ fn drain_input(state: &mut AgentState) {
             #[cfg(target_os = "windows")]
             InputEvent::SessionChanged(reason) => {
                 super::diagnostics::event(format_args!("session {reason}"));
+                if matches!(
+                    reason,
+                    "remote-disconnect"
+                        | "remote-connect"
+                        | "console-connect"
+                        | "console-disconnect"
+                ) {
+                    state.remote_session = RemoteSession::default();
+                }
                 if state.pending_since.is_some() {
                     disconnect(state)
                 } else {
@@ -889,8 +896,8 @@ fn queue_preview(
 }
 
 fn active_screen(state: &AgentState) -> Option<&(String, LogicalBounds)> {
-    if let Some(id) = &state.settings.display_id {
-        let id = runtime_display(id, state.settings.display_key.as_deref(), &state.keys)?;
+    if state.settings.display_id.is_some() || state.remote_session.selected().is_some() {
+        let id = state.remote_session.resolve(&state.settings, &state.keys)?;
         return state.screens.iter().find(|(name, _)| name == id);
     }
     let position = state.settings.local_position?;
@@ -966,13 +973,14 @@ fn handle_command(command: AgentCommand, state: &mut AgentState) -> Result<bool>
 
         AgentCommand::ArrangeDisplay(id, position) => {
             let first_layout = state.settings.local_position.is_none();
-            if !state.remote_session || state.settings.display_id.is_none() {
-                state.settings.display_key = unique_key(&state.keys, &id);
-                state.settings.display_id = Some(id);
-            }
+            state
+                .remote_session
+                .arrange(&mut state.settings, id, &state.keys);
+            state.last_peer_tick = Instant::now() - PEER_TICK;
             event(format_args!(
-                "layout local {position:?} {:?}",
-                state.settings.layout_revision
+                "layout local {position:?} {:?} remote_selection={:?}",
+                state.settings.layout_revision,
+                state.remote_session.selected()
             ));
             state.settings.local_position = Some(position);
             settings::save(&state.settings, &state.settings_path)?;
@@ -1219,7 +1227,7 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
     // Drain incoming work before generating a heartbeat. A Prepared response
     // queued by the handler goes straight back out in this same iteration.
     for _ in 0..16 {
-        match state.secure.as_ref().expect("connected").replies.try_recv() {
+        match state.secure.as_mut().expect("connected").receive() {
             Ok(reply) => handle_peer_message(state, reply?)?,
             Err(mpsc::TryRecvError::Empty) => break,
             Err(_) => {
@@ -1257,10 +1265,7 @@ fn exchange_peer_message(state: &mut AgentState) -> Result<()> {
                 start.elapsed().as_micros()
             ));
         }
-        secure
-            .send
-            .try_send(msg)
-            .map_err(|_| crate::error::AppError::Transport("peer writer unavailable".into()))?;
+        secure.enqueue(msg)?;
         next = state.outbox.pop_front();
     }
     Ok(())
@@ -1637,6 +1642,9 @@ fn display_match(state: &AgentState) -> &'static str {
             "saved-id-missing"
         };
     };
+    if state.remote_session.selected().is_some() {
+        return "session-selection";
+    }
     match state.settings.display_id.as_deref() {
         None => "layout",
         Some(saved)
